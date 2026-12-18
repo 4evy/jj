@@ -18,6 +18,7 @@ use interim::DateError;
 use interim::Dialect;
 use interim::parse_date_string;
 use jiff::ZonedDateTime;
+use jiff::fmt::temporal::DateTimeParser;
 use jiff::fmt::temporal::Pieces;
 use jiff::tz::TimeZone;
 use thiserror::Error;
@@ -34,6 +35,15 @@ pub enum DatePatternParseError {
     /// Failed to parse timestamp.
     #[error(transparent)]
     ParseError(#[from] DateError),
+}
+
+/// Error occurred while parsing a date-time expression.
+#[derive(Debug, Error)]
+#[error("Couldn't understand `{input}` as a date and time")]
+pub struct DateTimeExpressionParseError {
+    input: String,
+    #[source]
+    source: Box<dyn std::error::Error + Send + Sync>,
 }
 
 /// Represents an range of dates that may be matched against.
@@ -131,6 +141,72 @@ pub enum TimestampParseError {
     /// The date-time has no offset from UTC.
     #[error("Missing offset from UTC")]
     MissingOffset,
+}
+
+/// Parses an exact or relative date-time expression relative to `now`.
+///
+/// Expressions without an explicit time zone are interpreted in `now`'s time
+/// zone. For example, this accepts `now`, `yesterday 5pm`, and RFC 3339
+/// timestamps.
+pub fn parse_datetime_expression(
+    s: &str,
+    now: ZonedDateTime,
+) -> Result<Timestamp, DateTimeExpressionParseError> {
+    let s = s.trim();
+    let timestamp = parse_datetime(s)
+        .or_else(|_| parse_local_datetime(s, now).map(Timestamp::from_zoned))
+        .map_err(|source| DateTimeExpressionParseError {
+            input: s.to_owned(),
+            source,
+        })?;
+    // Jiff additionally supports offsets up to 25:59:59
+    if timestamp.tz_offset.unsigned_abs() >= 24 * 60 {
+        return Err(DateTimeExpressionParseError {
+            input: s.to_owned(),
+            source: "UTC offset must be less than 24 hours".into(),
+        });
+    }
+    Ok(timestamp)
+}
+
+fn parse_local_datetime(
+    s: &str,
+    now: ZonedDateTime,
+) -> Result<ZonedDateTime, Box<dyn std::error::Error + Send + Sync>> {
+    // jj displays a space before the offset. Parse the offset with Jiff:
+    // interim would normalize invalid offsets and convert to `now`'s zone
+    if let Some(index) = s.rfind(['+', '-'])
+        && s[..index].contains(':')
+    {
+        let zone = DateTimeParser::new().parse_time_zone(&s[index..])?;
+        return Ok(parse_date_string(
+            &s[..index],
+            now.with_time_zone(zone),
+            Dialect::Us,
+        )?);
+    }
+
+    // Elapsed time can cross a DST transition. Even `now` can be the
+    // second occurrence of a repeated hour, so don't round-trip via civil time
+    match interim::parse_duration(s) {
+        Ok(interim::Interval::Seconds(seconds)) => {
+            return Ok(now.checked_add(jiff::Span::new().seconds(seconds))?);
+        }
+        Ok(interim::Interval::Days(0)) => return Ok(now),
+        _ => {}
+    }
+
+    // Resolve wall times ourselves: interim's Jiff backend would silently
+    // shift a nonexistent local time across a daylight-saving gap
+    let fixed = now.with_time_zone(TimeZone::fixed(now.offset()));
+    let datetime = parse_date_string(s, fixed, Dialect::Us)?;
+    let local = now
+        .time_zone()
+        .to_ambiguous_zoned_datetime(datetime.datetime());
+    match local.offset() {
+        jiff::tz::AmbiguousOffset::Fold { .. } => Ok(local.earlier()?),
+        _ => Ok(local.unambiguous()?),
+    }
 }
 
 #[cfg(test)]
@@ -314,5 +390,103 @@ mod tests {
             parse_from_rfc3339("2000-01-23T01:23:45"),
             Err(TimestampParseError::MissingOffset)
         );
+    }
+
+    #[test]
+    fn test_parse_datetime_expression() {
+        let now: ZonedDateTime = "2024-01-01T08:00:00-08:00[-08:00]".parse().unwrap();
+        let parse = |expression| parse_datetime_expression(expression, now.clone()).unwrap();
+
+        assert_eq!(parse("now"), Timestamp::from_zoned(now.clone()));
+        assert_eq!(
+            parse("yesterday 5pm"),
+            parse_datetime("2023-12-31T17:00:00-08:00").unwrap()
+        );
+        assert_eq!(
+            parse("2023-03-25 01:30:45 -05:00"),
+            parse_datetime("2023-03-25T01:30:45-05:00").unwrap()
+        );
+        for (expression, expected) in [
+            ("32 hours", "2024-01-02T16:00:00-08:00"),
+            ("42 days", "2024-02-12T08:00:00-08:00"),
+            ("42 months", "2027-07-01T00:00:00-08:00"),
+            ("25 years", "2049-01-01T00:00:00-08:00"),
+            ("Sun, 23 Jan 2000 01:23:45 PST", "2000-01-23T01:23:45-08:00"),
+        ] {
+            assert_eq!(parse(expression), parse_datetime(expected).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_parse_datetime_expression_across_dst() {
+        let tz = TimeZone::posix("PST8PDT,M3.2.0,M11.1.0").unwrap();
+        let now = |s: &str| {
+            s.parse::<jiff::Timestamp>()
+                .unwrap()
+                .to_zoned_datetime(tz.clone())
+        };
+        let spring = now("2024-03-10T03:30:00-07:00");
+        assert_eq!(
+            parse_datetime_expression("1 hour ago", spring.clone()).unwrap(),
+            parse_datetime("2024-03-10T01:30:00-08:00").unwrap()
+        );
+        assert_eq!(
+            parse_datetime_expression("yesterday", spring.clone()).unwrap(),
+            parse_datetime("2024-03-09T03:30:00-08:00").unwrap()
+        );
+        assert!(parse_datetime_expression("today 02:30", spring).is_err());
+
+        let fall = now("2024-11-03T01:30:00-08:00");
+        assert_eq!(
+            parse_datetime_expression("now", fall.clone()).unwrap(),
+            Timestamp::from_zoned(fall.clone())
+        );
+        for expression in ["1 hour ago", "today 01:30"] {
+            assert_eq!(
+                parse_datetime_expression(expression, fall.clone()).unwrap(),
+                parse_datetime("2024-11-03T01:30:00-07:00").unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_datetime_expression_preserves_exact_offset_and_precision() {
+        let now: ZonedDateTime = "2024-01-01T08:00:00-08:00[-08:00]".parse().unwrap();
+        let expected = parse_datetime("2023-03-25T01:30:45.123+05:30").unwrap();
+        for expression in [
+            "2023-03-25 01:30:45.123 +05:30",
+            "2023-03-25T01:30:45.123+05:30",
+            " 2023-03-25T01:30:45.123+05:30 \n",
+        ] {
+            assert_eq!(
+                parse_datetime_expression(expression, now.clone()).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            parse_datetime_expression("2023-03-25 01:30 +05:30", now.clone()).unwrap(),
+            parse_datetime("2023-03-25T01:30:00+05:30").unwrap()
+        );
+    }
+
+    #[test]
+    fn test_parse_datetime_expression_rejects_invalid_input() {
+        let now: ZonedDateTime = "2024-01-01T08:00:00-08:00[-08:00]".parse().unwrap();
+        for expression in [
+            "",
+            " \n ",
+            "not a date",
+            "2023-02-29",
+            "2024-02-30",
+            "2024-13-01",
+            "2024-01-01T12:00:00+25:00",
+            "2024-01-01T12:00:00+99:00",
+            "2024-01-01 12:00:00 -05:60",
+        ] {
+            assert!(
+                parse_datetime_expression(expression, now.clone()).is_err(),
+                "accepted invalid input: {expression:?}"
+            );
+        }
     }
 }
