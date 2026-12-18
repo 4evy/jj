@@ -166,8 +166,8 @@ Use `jj git ref push` to push one revision to an application-specific ref such
 as Gerrit's `refs/for/main`. Unlike `jj git push`, this low-level command does
 not create or track a bookmark. It also does not check for private commits,
 missing descriptions or identities, or conflicts, and it does not use
-`git.sign-on-push`. It pushes the selected Git commit as stored. Each invocation
-must choose one of the following update modes:
+`revsets.git-sign-on-push`. It pushes the selected Git commit as stored. Each
+invocation must choose one of the following update modes:
 
 ```shell
 # Unconditional update

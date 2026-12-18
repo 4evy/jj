@@ -2119,7 +2119,7 @@ This low-level command is intended for application-specific refs such as Gerrit'
 
 Each invocation must choose whether to push unconditionally, require the ref to be absent, or require it to point to an expected object ID.
 
-Unlike `jj git push`, this command does not check for private commits, missing descriptions or identities, or conflicts. It also does not use `git.sign-on-push`; it pushes the selected Git commit as stored.
+Unlike `jj git push`, this command does not check for private commits, missing descriptions or identities, or conflicts. It also does not use `revsets.git-sign-on-push`; it pushes the selected Git commit as stored.
 
 **Usage:** `jj git ref push [OPTIONS] <--force|--expected-at <OBJECT_ID>|--expected-absent> <REVISION> <REF>`
 

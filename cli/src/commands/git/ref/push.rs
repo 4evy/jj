@@ -46,7 +46,7 @@ use crate::ui::Ui;
 ///
 /// Unlike `jj git push`, this command does not check for private commits,
 /// missing descriptions or identities, or conflicts. It also does not use
-/// `git.sign-on-push`; it pushes the selected Git commit as stored.
+/// `revsets.git-sign-on-push`; it pushes the selected Git commit as stored.
 #[derive(clap::Args, Clone, Debug)]
 #[command(group(
     ArgGroup::new("safety")
