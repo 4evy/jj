@@ -777,7 +777,7 @@ async fn abandon_unreachable_commits(
 ) -> Result<Vec<Commit>, GitImportError> {
     let pinned_expression = RevsetExpression::union_all(&[
         // Local refs are usually visible, no need to filter out hidden
-        RevsetExpression::commits(pinned_commit_ids(mut_repo.view())),
+        RevsetExpression::commits(mut_repo.view().local_pinned_commit_ids().cloned().collect()),
         RevsetExpression::commits(remotely_pinned_commit_ids(mut_repo.view()))
             // Hidden remote refs should not contribute to pinning
             .intersection(&RevsetExpression::visible_heads().ancestors()),
@@ -1147,28 +1147,6 @@ fn default_remote_ref_state_for(
         // TODO: add option to not track tags by default?
         GitRefKind::Tag => RemoteRefState::Tracked,
     }
-}
-
-/// Commits referenced by local branches, tags, or fetched Git refs.
-///
-/// On `import_refs()`, this is similar to collecting commits referenced by
-/// `view.git_refs()`. Main difference is that local branches can be moved by
-/// tracking remotes, and such mutation isn't applied to `view.git_refs()` yet.
-///
-/// Fetched Git refs are also local pins. They can intentionally preserve a
-/// review commit after a normal remote bookmark stops reaching it, so
-/// Git-import abandonment must not treat their targets as unreachable.
-fn pinned_commit_ids(view: &View) -> Vec<CommitId> {
-    itertools::chain!(
-        view.local_bookmarks().map(|(_, target)| target),
-        view.local_tags().map(|(_, target)| target),
-        view.fetched_git_refs()
-            .values()
-            .flat_map(|refs| refs.values())
-    )
-    .flat_map(|target| target.present_adds())
-    .cloned()
-    .collect()
 }
 
 /// Commits referenced by untracked remote bookmarks/tags including hidden ones.

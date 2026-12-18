@@ -1000,23 +1000,20 @@ impl MutableRepo {
             .try_collect()
             .await?;
 
-        let mut view = self.view().store_view().clone();
         for commit_id in self.parent_mapping.keys() {
-            view.head_ids.remove(commit_id);
+            self.view.remove_head(commit_id);
         }
+        let view = self.view.store_view_mut();
         view.head_ids.extend(heads_to_add);
-        // Fetched Git refs intentionally name the remote-imported commit, not
-        // the user's later local rewrite of that change. If that commit is
-        // rewritten locally, removing the old head would otherwise leave refs
-        // like refs/pull/123/head@origin pointing at a hidden commit.
-        let fetched_ref_heads = view
-            .fetched_git_refs
-            .values()
-            .flat_map(|refs| refs.values())
-            .flat_map(|target| target.present_adds().cloned())
-            .collect_vec();
-        view.head_ids.extend(fetched_ref_heads);
-        self.set_view(view);
+        // A fetched ref pins the original commit, not its local rewrite
+        view.head_ids.extend(
+            view.fetched_git_refs
+                .values()
+                .flat_map(|refs| refs.values())
+                .flat_map(RefTarget::present_adds)
+                .filter(|id| self.parent_mapping.contains_key(*id))
+                .cloned(),
+        );
         // TODO: indexing error shouldn't be a "RevsetEvaluationError"
         self.normalize_heads()
             .await
@@ -1367,18 +1364,7 @@ impl MutableRepo {
                     .iter()
                     .filter(|&(name, _)| name != workspace_name)
                     .map(|(_, wc_id)| wc_id),
-                view.local_bookmarks()
-                    .flat_map(|(_, target)| target.present_adds()),
-                view.local_tags()
-                    .flat_map(|(_, target)| target.present_adds()),
-                // A fetched Git ref names the remote-imported commit, not the
-                // user's later local rewrite of that change. Keep that original
-                // commit visible so refs like refs/pull/123/head@origin don't
-                // end up pointing at a hidden commit after `jj edit`.
-                view.fetched_git_refs()
-                    .values()
-                    .flat_map(|refs| refs.values())
-                    .flat_map(|target| target.present_adds()),
+                view.local_pinned_commit_ids(),
             )
             .any(|id| id == commit_id)
         };
@@ -1800,42 +1786,11 @@ impl MutableRepo {
             self.merge_git_ref(name, base_target, other_target).await?;
         }
 
-        let mut fetched_ref_remotes = BTreeMap::new();
-        for remote_name in base
-            .fetched_git_refs()
-            .keys()
-            .chain(self.view().fetched_git_refs().keys())
-            .chain(other.fetched_git_refs().keys())
-        {
-            fetched_ref_remotes.insert(remote_name.clone(), ());
-        }
-        for remote_name in fetched_ref_remotes.keys() {
-            let empty_refs = BTreeMap::new();
-            let base_refs = base
-                .fetched_git_refs()
-                .get(remote_name)
-                .unwrap_or(&empty_refs);
-            let other_refs = other
-                .fetched_git_refs()
-                .get(remote_name)
-                .unwrap_or(&empty_refs);
-            let changed_fetched_refs = diff_named_ref_targets(
-                base_refs
-                    .iter()
-                    .map(|(name, target)| (name.as_ref(), target)),
-                other_refs
-                    .iter()
-                    .map(|(name, target)| (name.as_ref(), target)),
-            );
-            for (ref_name, (base_target, other_target)) in changed_fetched_refs {
-                self.merge_fetched_git_ref(
-                    remote_name.as_ref(),
-                    ref_name,
-                    base_target,
-                    other_target,
-                )
+        let changed_fetched_refs =
+            diff_named_ref_targets(base.all_fetched_git_refs(), other.all_fetched_git_refs());
+        for ((remote_name, ref_name), (base_target, other_target)) in changed_fetched_refs {
+            self.merge_fetched_git_ref(remote_name, ref_name, base_target, other_target)
                 .await?;
-            }
         }
 
         let changed_remote_bookmarks =

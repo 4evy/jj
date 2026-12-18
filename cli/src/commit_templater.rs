@@ -425,6 +425,7 @@ pub struct CommitKeywordCache {
     bookmarks_index: OnceCell<Rc<CommitRefsIndex>>,
     tags_index: OnceCell<Rc<CommitRefsIndex>>,
     git_refs_index: OnceCell<Rc<CommitRefsIndex>>,
+    fetched_git_refs_index: OnceCell<Rc<CommitRefsIndex>>,
     is_immutable_fn: OnceCell<Rc<RevsetContainingFn<'static>>>,
 }
 
@@ -440,8 +441,28 @@ impl CommitKeywordCache {
     }
 
     pub fn git_refs_index(&self, repo: &dyn Repo) -> &Rc<CommitRefsIndex> {
-        self.git_refs_index
-            .get_or_init(|| Rc::new(build_commit_refs_index(repo.view().git_refs())))
+        self.git_refs_index.get_or_init(|| {
+            Rc::new(
+                repo.view()
+                    .git_refs()
+                    .iter()
+                    .map(|(name, target)| CommitRef::local_only(name, target.clone()))
+                    .collect(),
+            )
+        })
+    }
+
+    pub fn fetched_git_refs_index(&self, repo: &dyn Repo) -> &Rc<CommitRefsIndex> {
+        self.fetched_git_refs_index.get_or_init(|| {
+            Rc::new(
+                repo.view()
+                    .all_fetched_git_refs()
+                    .map(|((remote, name), target)| {
+                        CommitRef::remote_only(name, remote, target.clone())
+                    })
+                    .collect(),
+            )
+        })
     }
 
     pub fn is_immutable_fn(
@@ -674,6 +695,18 @@ fn register_commit_methods(table: &mut CommitTemplateSymbolTable<'_>) {
                 .clone();
             let out_property =
                 self_property.map(move |commit| collect_remote_refs(index.get(commit.id())));
+            Ok(out_property.into_dyn_wrapped())
+        },
+    );
+    methods.insert(
+        "fetched_git_refs",
+        |language, _diagnostics, _build_ctx, self_property, function| {
+            function.expect_no_arguments()?;
+            let index = language
+                .keyword_cache
+                .fetched_git_refs_index(language.repo)
+                .clone();
+            let out_property = self_property.map(move |commit| index.get(commit.id()).to_vec());
             Ok(out_property.into_dyn_wrapped())
         },
     );
@@ -1461,11 +1494,23 @@ pub struct CommitRefsIndex {
     index: HashMap<CommitId, Vec<Rc<CommitRef>>>,
 }
 
+impl FromIterator<Rc<CommitRef>> for CommitRefsIndex {
+    fn from_iter<I: IntoIterator<Item = Rc<CommitRef>>>(iter: I) -> Self {
+        let mut index = Self::default();
+        for commit_ref in iter {
+            index.insert(commit_ref);
+        }
+        index
+    }
+}
+
 impl CommitRefsIndex {
-    fn insert<'a>(&mut self, ids: impl IntoIterator<Item = &'a CommitId>, name: Rc<CommitRef>) {
-        for id in ids {
-            let commit_refs = self.index.entry(id.clone()).or_default();
-            commit_refs.push(name.clone());
+    fn insert(&mut self, commit_ref: Rc<CommitRef>) {
+        for id in commit_ref.target().present_adds() {
+            self.index
+                .entry(id.clone())
+                .or_default()
+                .push(commit_ref.clone());
         }
     }
 
@@ -1487,23 +1532,12 @@ fn build_local_remote_refs_index<'a>(
                 local_target.clone(),
                 remote_refs.iter().map(|&(_, remote_ref)| remote_ref),
             );
-            index.insert(local_target.present_adds(), commit_ref);
+            index.insert(commit_ref);
         }
         for &(remote_name, remote_ref) in &remote_refs {
             let commit_ref = CommitRef::remote(name, remote_name, remote_ref.clone(), local_target);
-            index.insert(remote_ref.target.present_adds(), commit_ref);
+            index.insert(commit_ref);
         }
-    }
-    index
-}
-
-fn build_commit_refs_index<'a, K: Into<String>>(
-    ref_pairs: impl IntoIterator<Item = (K, &'a RefTarget)>,
-) -> CommitRefsIndex {
-    let mut index = CommitRefsIndex::default();
-    for (name, target) in ref_pairs {
-        let commit_ref = CommitRef::local_only(name, target.clone());
-        index.insert(target.present_adds(), commit_ref);
     }
     index
 }

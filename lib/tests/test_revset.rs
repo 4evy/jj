@@ -1076,6 +1076,62 @@ fn test_resolve_symbol_tags() -> TestResult {
 }
 
 #[test]
+fn test_resolve_symbol_fetched_git_refs() -> TestResult {
+    let test_repo = TestRepo::init();
+    let mut tx = test_repo.repo.start_transaction();
+    let repo = tx.repo_mut();
+    let base = write_random_commit(repo);
+    let left = write_random_commit(repo);
+    let right = write_random_commit(repo);
+    let name = "refs/pull/42/head";
+    let sides = vec![left.id().clone(), right.id().clone()];
+    repo.set_fetched_git_ref_target(
+        "origin".as_ref(),
+        name.as_ref(),
+        RefTarget::from_legacy_form([base.id().clone()], sides.clone()),
+    );
+    repo.set_fetched_git_ref_target(
+        "mirror".as_ref(),
+        name.as_ref(),
+        RefTarget::normal(base.id().clone()),
+    );
+
+    // A symbol must resolve unambiguously, but a pattern selects both sides
+    assert_matches!(
+        resolve_symbol(repo, "refs/pull/42/head@origin"),
+        Err(RevsetResolutionError::ConflictedRef { kind: "fetched_git_ref", targets, .. })
+            if targets == sides
+    );
+    assert_eq!(
+        resolve_symbol(repo, "fetched_git_refs('refs/pull/*/head', remote='ori*')")?,
+        sides,
+    );
+    assert_eq!(
+        resolve_symbol(repo, "fetched_git_refs(remote=mirror)")?,
+        [base.id().clone()],
+    );
+    assert!(resolve_symbol(repo, "fetched_git_refs('refs/tags/*')")?.is_empty());
+
+    // A bookmark with the same spelling takes precedence only for direct lookup
+    repo.set_remote_bookmark(
+        remote_symbol(name, "origin"),
+        RemoteRef {
+            target: RefTarget::normal(base.id().clone()),
+            state: RemoteRefState::New,
+        },
+    );
+    assert_eq!(
+        resolve_symbol(repo, "refs/pull/42/head@origin")?,
+        [base.id().clone()]
+    );
+    assert_eq!(
+        resolve_symbol(repo, "fetched_git_refs('refs/pull/42/head', origin)")?,
+        sides
+    );
+    Ok(())
+}
+
+#[test]
 fn test_resolve_symbol_remote_tags_or_bookmarks() -> TestResult {
     let test_repo = TestRepo::init();
     let repo = &test_repo.repo;

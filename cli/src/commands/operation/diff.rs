@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::fmt::Display;
 use std::slice;
 use std::sync::Arc;
 
@@ -438,172 +439,112 @@ pub async fn show_op_diff(
         }
     }
 
-    let changed_local_bookmarks = diff_named_ref_targets(
-        from_repo.view().local_bookmarks(),
-        to_repo.view().local_bookmarks(),
+    let from = from_repo.view();
+    let to = to_repo.view();
+    write_ref_changes(
+        formatter,
+        with_content_format,
+        current_repo,
+        commit_summary_template,
+        "local bookmarks",
+        diff_named_ref_targets(from.local_bookmarks(), to.local_bookmarks())
+            .map(|(name, targets)| (name.as_symbol(), targets)),
+        |target| (target, None),
     )
-    .collect_vec();
-    if !changed_local_bookmarks.is_empty() {
-        writeln!(formatter)?;
-        with_content_format
-            .write(formatter, async |formatter| {
-                writeln!(formatter, "Changed local bookmarks:")
-            })
-            .await?;
-        for (name, (from_target, to_target)) in changed_local_bookmarks {
-            with_content_format
-                .write(formatter, async |formatter| {
-                    writeln!(formatter, "{name}:", name = name.as_symbol())?;
-                    write_ref_target_summary(
-                        formatter,
-                        current_repo,
-                        commit_summary_template,
-                        to_target,
-                        true,
-                        None,
-                    )
-                    .await?;
-                    write_ref_target_summary(
-                        formatter,
-                        current_repo,
-                        commit_summary_template,
-                        from_target,
-                        false,
-                        None,
-                    )
-                    .await
-                })
-                .await?;
-        }
-    }
+    .await?;
+    write_ref_changes(
+        formatter,
+        with_content_format,
+        current_repo,
+        commit_summary_template,
+        "local tags",
+        diff_named_ref_targets(from.local_tags(), to.local_tags())
+            .map(|(name, targets)| (name.as_symbol(), targets)),
+        |target| (target, None),
+    )
+    .await?;
 
-    let changed_local_tags =
-        diff_named_ref_targets(from_repo.view().local_tags(), to_repo.view().local_tags())
-            .collect_vec();
-    if !changed_local_tags.is_empty() {
-        writeln!(formatter)?;
-        with_content_format
-            .write(formatter, async |formatter| {
-                writeln!(formatter, "Changed local tags:")
-            })
-            .await?;
-        for (name, (from_target, to_target)) in changed_local_tags {
-            with_content_format
-                .write(formatter, async |formatter| {
-                    writeln!(formatter, "{name}:", name = name.as_symbol())?;
-                    write_ref_target_summary(
-                        formatter,
-                        current_repo,
-                        commit_summary_template,
-                        to_target,
-                        true,
-                        None,
-                    )
-                    .await?;
-                    write_ref_target_summary(
-                        formatter,
-                        current_repo,
-                        commit_summary_template,
-                        from_target,
-                        false,
-                        None,
-                    )
-                    .await
-                })
-                .await?;
-        }
-    }
-
+    // Changes to the backing Git repo are usually covered by local refs
     let ignored_remote = default_ignored_remote_name(current_repo.store());
-    let get_remote_ref_prefix = |remote_ref: &RemoteRef| match remote_ref.state {
-        RemoteRefState::New => "untracked",
-        RemoteRefState::Tracked => "tracked",
-    };
-
-    let changed_remote_bookmarks = diff_named_remote_refs(
-        from_repo.view().all_remote_bookmarks(),
-        to_repo.view().all_remote_bookmarks(),
+    fn remote_target(remote_ref: &RemoteRef) -> (&RefTarget, Option<&'static str>) {
+        let prefix = match remote_ref.state {
+            RemoteRefState::New => "untracked",
+            RemoteRefState::Tracked => "tracked",
+        };
+        (&remote_ref.target, Some(prefix))
+    }
+    write_ref_changes(
+        formatter,
+        with_content_format,
+        current_repo,
+        commit_summary_template,
+        "remote bookmarks",
+        diff_named_remote_refs(from.all_remote_bookmarks(), to.all_remote_bookmarks())
+            .filter(|(symbol, _)| Some(symbol.remote) != ignored_remote),
+        remote_target,
     )
-    // Skip updates to the local git repo, since they should typically be covered in
-    // local branches.
-    .filter(|(symbol, _)| ignored_remote.is_none_or(|ignored| symbol.remote != ignored))
-    .collect_vec();
-    if !changed_remote_bookmarks.is_empty() {
-        writeln!(formatter)?;
-        with_content_format
-            .write(formatter, async |formatter| {
-                writeln!(formatter, "Changed remote bookmarks:")
-            })
-            .await?;
-        for (symbol, (from_ref, to_ref)) in changed_remote_bookmarks {
-            with_content_format
+    .await?;
+    write_ref_changes(
+        formatter,
+        with_content_format,
+        current_repo,
+        commit_summary_template,
+        "remote tags",
+        diff_named_remote_refs(from.all_remote_tags(), to.all_remote_tags())
+            .filter(|(symbol, _)| Some(symbol.remote) != ignored_remote),
+        remote_target,
+    )
+    .await?;
+    write_ref_changes(
+        formatter,
+        with_content_format,
+        current_repo,
+        commit_summary_template,
+        "fetched Git refs",
+        diff_named_ref_targets(from.all_fetched_git_refs(), to.all_fetched_git_refs())
+            .map(|((remote, name), targets)| (name.to_remote_symbol(remote), targets)),
+        |target| (target, None),
+    )
+    .await
+}
+
+async fn write_ref_changes<'a, T: 'a>(
+    formatter: &mut dyn Formatter,
+    content_format: &LogContentFormat,
+    repo: &dyn Repo,
+    commit_summary_template: &TemplateRenderer<'_, Commit>,
+    heading: &str,
+    changes: impl Iterator<Item = (impl Display, (&'a T, &'a T))>,
+    describe: impl Fn(&'a T) -> (&'a RefTarget, Option<&'static str>),
+) -> Result<(), CommandError> {
+    for (index, (symbol, (from, to))) in changes.enumerate() {
+        if index == 0 {
+            writeln!(formatter)?;
+            content_format
                 .write(formatter, async |formatter| {
-                    writeln!(formatter, "{symbol}:")?;
-                    write_ref_target_summary(
-                        formatter,
-                        current_repo,
-                        commit_summary_template,
-                        &to_ref.target,
-                        true,
-                        Some(get_remote_ref_prefix(to_ref)),
-                    )
-                    .await?;
-                    write_ref_target_summary(
-                        formatter,
-                        current_repo,
-                        commit_summary_template,
-                        &from_ref.target,
-                        false,
-                        Some(get_remote_ref_prefix(from_ref)),
-                    )
-                    .await
+                    writeln!(formatter, "Changed {heading}:")
                 })
                 .await?;
         }
-    }
-
-    let changed_remote_tags = diff_named_remote_refs(
-        from_repo.view().all_remote_tags(),
-        to_repo.view().all_remote_tags(),
-    )
-    // Skip updates to the local git repo, since they should typically be covered in
-    // local tags.
-    .filter(|(symbol, _)| ignored_remote.is_none_or(|ignored| symbol.remote != ignored))
-    .collect_vec();
-    if !changed_remote_tags.is_empty() {
-        writeln!(formatter)?;
-        with_content_format
+        content_format
             .write(formatter, async |formatter| {
-                writeln!(formatter, "Changed remote tags:")
-            })
-            .await?;
-        for (symbol, (from_ref, to_ref)) in changed_remote_tags {
-            with_content_format
-                .write(formatter, async |formatter| {
-                    writeln!(formatter, "{symbol}:")?;
+                writeln!(formatter, "{symbol}:")?;
+                for (value, added) in [(to, true), (from, false)] {
+                    let (target, prefix) = describe(value);
                     write_ref_target_summary(
                         formatter,
-                        current_repo,
+                        repo,
                         commit_summary_template,
-                        &to_ref.target,
-                        true,
-                        Some(get_remote_ref_prefix(to_ref)),
+                        target,
+                        added,
+                        prefix,
                     )
                     .await?;
-                    write_ref_target_summary(
-                        formatter,
-                        current_repo,
-                        commit_summary_template,
-                        &from_ref.target,
-                        false,
-                        Some(get_remote_ref_prefix(from_ref)),
-                    )
-                    .await
-                })
-                .await?;
-        }
+                }
+                Ok::<_, CommandError>(())
+            })
+            .await?;
     }
-
     Ok(())
 }
 

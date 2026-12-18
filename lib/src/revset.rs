@@ -38,7 +38,9 @@ use jj_core::object_id::PrefixResolution;
 use jj_core::op_store::LocalRemoteRefTarget;
 use jj_core::op_store::OperationId;
 use jj_core::op_store::RefTarget;
+use jj_core::op_store::RemoteRef;
 use jj_core::op_store::RemoteRefState;
+use jj_core::ref_name::GitRefName;
 use jj_core::ref_name::RefName;
 use jj_core::ref_name::RemoteName;
 use jj_core::ref_name::RemoteRefSymbol;
@@ -154,7 +156,7 @@ pub enum RevsetCommitRef {
     WorkingCopies,
     /// Symbol such as a bookmark, tag, or commit/change ID prefix.
     Symbol(String),
-    /// Remote bookmark or tag symbol (`name@remote`).
+    /// Remote bookmark, tag, or fetched Git ref symbol (`name@remote`)
     RemoteSymbol(RemoteRefSymbolBuf),
     /// Change ID prefix, as in `change_id(prefix)`.
     ChangeId(HexPrefix),
@@ -178,9 +180,11 @@ pub enum RevsetCommitRef {
         /// If set, only matches remote tags in this state.
         remote_ref_state: Option<RemoteRefState>,
     },
+    /// Explicitly fetched Git refs matching the expression
+    FetchedGitRefs(RemoteRefSymbolExpression),
 }
 
-/// String expressions to match `name@remote` bookmarks/tags.
+/// String expressions to match `name@remote` symbols
 #[derive(Clone, Debug)]
 pub struct RemoteRefSymbolExpression {
     /// Matches local name.
@@ -499,6 +503,11 @@ impl<St: ExpressionState<CommitRef = RevsetCommitRef>> RevsetExpression<St> {
             symbol,
             remote_ref_state,
         }))
+    }
+
+    /// Targets of explicitly fetched Git refs matching `symbol`
+    pub fn fetched_git_refs(symbol: RemoteRefSymbolExpression) -> Arc<Self> {
+        Arc::new(Self::CommitRef(RevsetCommitRef::FetchedGitRefs(symbol)))
     }
 }
 
@@ -1025,6 +1034,10 @@ static BUILTIN_FUNCTION_MAP: LazyLock<HashMap<&str, RevsetFunction>> = LazyLock:
         let symbol = parse_remote_refs_arguments(diagnostics, function, context)?;
         let state = None;
         Ok(RevsetExpression::remote_tags(symbol, state))
+    });
+    map.insert("fetched_git_refs", |diagnostics, function, context| {
+        let symbol = parse_remote_refs_arguments(diagnostics, function, context)?;
+        Ok(RevsetExpression::fetched_git_refs(symbol))
     });
     map.insert("tracked_remote_tags", |diagnostics, function, context| {
         let symbol = parse_remote_refs_arguments(diagnostics, function, context)?;
@@ -2687,6 +2700,12 @@ fn resolve_remote_symbol(
     if let Some(id) = to_resolved_ref("remote_bookmark", symbol, &remote_ref.target)? {
         return Ok(id);
     }
+    let fetched_target = repo
+        .view()
+        .get_fetched_git_ref(symbol.remote, GitRefName::new(symbol.name.as_str()));
+    if let Some(id) = to_resolved_ref("fetched_git_ref", symbol, fetched_target)? {
+        return Ok(id);
+    }
     Err(make_no_such_symbol_error(repo, symbol.to_string()))
 }
 
@@ -2732,10 +2751,15 @@ fn make_no_such_symbol_error(repo: &dyn Repo, name: String) -> RevsetResolutionE
     let include_synced_remotes = name.contains('@');
     let tag_names = all_formatted_ref_symbols(repo.view().tags(), include_synced_remotes);
     let bookmark_names = all_formatted_ref_symbols(repo.view().bookmarks(), include_synced_remotes);
-    // A remote ref with the exact name is a better hint than any similar name.
+    let fetched_ref_names = repo
+        .view()
+        .all_fetched_git_refs()
+        .map(|((remote, ref_name), _)| format_remote_symbol(ref_name.as_str(), remote.as_str()));
+    // A remote ref with the exact name is a better hint than any similar name
     let remote_prefix = format!("{name}@");
-    let (exact_names, other_names): (Vec<_>, Vec<_>) = itertools::chain(tag_names, bookmark_names)
-        .partition(|cand| cand.starts_with(&remote_prefix));
+    let (exact_names, other_names): (Vec<_>, Vec<_>) =
+        itertools::chain!(tag_names, bookmark_names, fetched_ref_names)
+            .partition(|cand| cand.starts_with(&remote_prefix));
     let mut candidates = if exact_names.is_empty() {
         collect_similar(&name, other_names)
     } else {
@@ -3013,7 +3037,8 @@ impl SymbolKey {
             | RevsetCommitRef::Bookmarks(_)
             | RevsetCommitRef::RemoteBookmarks { .. }
             | RevsetCommitRef::Tags(_)
-            | RevsetCommitRef::RemoteTags { .. } => None,
+            | RevsetCommitRef::RemoteTags { .. }
+            | RevsetCommitRef::FetchedGitRefs(_) => None,
         }
     }
 
@@ -3051,6 +3076,23 @@ fn resolve_commit_ref(
     repo: &dyn Repo,
     commit_ref: &RevsetCommitRef,
 ) -> Result<Vec<CommitId>, RevsetResolutionError> {
+    fn collect_targets<'a, K>(refs: impl Iterator<Item = (K, &'a RefTarget)>) -> Vec<CommitId> {
+        refs.flat_map(|(_, target)| target.present_adds())
+            .cloned()
+            .collect()
+    }
+
+    fn collect_remote_targets<'a>(
+        refs: impl Iterator<Item = (RemoteRefSymbol<'a>, &'a RemoteRef)>,
+        state: Option<RemoteRefState>,
+    ) -> Vec<CommitId> {
+        collect_targets(
+            refs.filter(|(_, remote_ref)| state.is_none_or(|s| remote_ref.state == s))
+                .map(|(symbol, remote_ref)| (symbol, &remote_ref.target)),
+        )
+    }
+
+    let view = repo.view();
     match commit_ref {
         RevsetCommitRef::Symbol(_)
         | RevsetCommitRef::ChangeId(_)
@@ -3062,68 +3104,36 @@ fn resolve_commit_ref(
             Ok(vec![commit_id])
         }
         RevsetCommitRef::WorkingCopy(name) => {
-            if let Some(commit_id) = repo.view().get_wc_commit_id(name) {
+            if let Some(commit_id) = view.get_wc_commit_id(name) {
                 Ok(vec![commit_id.clone()])
             } else {
                 Err(RevsetResolutionError::WorkspaceMissingWorkingCopy { name: name.clone() })
             }
         }
-        RevsetCommitRef::WorkingCopies => {
-            let wc_commits = repo.view().wc_commit_ids().values().cloned().collect_vec();
-            Ok(wc_commits)
-        }
-        RevsetCommitRef::Bookmarks(expression) => {
-            let commit_ids = repo
-                .view()
-                .local_bookmarks_matching(&expression.to_matcher())
-                .flat_map(|(_, target)| target.present_adds())
-                .cloned()
-                .collect();
-            Ok(commit_ids)
-        }
+        RevsetCommitRef::WorkingCopies => Ok(view.wc_commit_ids().values().cloned().collect()),
+        RevsetCommitRef::Bookmarks(expression) => Ok(collect_targets(
+            view.local_bookmarks_matching(&expression.to_matcher()),
+        )),
         RevsetCommitRef::RemoteBookmarks {
             symbol,
             remote_ref_state,
-        } => {
-            let name_matcher = symbol.name.to_matcher();
-            let remote_matcher = symbol.remote.to_matcher();
-            let commit_ids = repo
-                .view()
-                .remote_bookmarks_matching(&name_matcher, &remote_matcher)
-                .filter(|(_, remote_ref)| {
-                    remote_ref_state.is_none_or(|state| remote_ref.state == state)
-                })
-                .flat_map(|(_, remote_ref)| remote_ref.target.present_adds())
-                .cloned()
-                .collect();
-            Ok(commit_ids)
-        }
-        RevsetCommitRef::Tags(expression) => {
-            let commit_ids = repo
-                .view()
-                .local_tags_matching(&expression.to_matcher())
-                .flat_map(|(_, target)| target.present_adds())
-                .cloned()
-                .collect();
-            Ok(commit_ids)
-        }
+        } => Ok(collect_remote_targets(
+            view.remote_bookmarks_matching(&symbol.name.to_matcher(), &symbol.remote.to_matcher()),
+            *remote_ref_state,
+        )),
+        RevsetCommitRef::Tags(expression) => Ok(collect_targets(
+            view.local_tags_matching(&expression.to_matcher()),
+        )),
         RevsetCommitRef::RemoteTags {
             symbol,
             remote_ref_state,
-        } => {
-            let name_matcher = symbol.name.to_matcher();
-            let remote_matcher = symbol.remote.to_matcher();
-            let commit_ids = repo
-                .view()
-                .remote_tags_matching(&name_matcher, &remote_matcher)
-                .filter(|(_, remote_ref)| {
-                    remote_ref_state.is_none_or(|state| remote_ref.state == state)
-                })
-                .flat_map(|(_, remote_ref)| remote_ref.target.present_adds())
-                .cloned()
-                .collect();
-            Ok(commit_ids)
-        }
+        } => Ok(collect_remote_targets(
+            view.remote_tags_matching(&symbol.name.to_matcher(), &symbol.remote.to_matcher()),
+            *remote_ref_state,
+        )),
+        RevsetCommitRef::FetchedGitRefs(symbol) => Ok(collect_targets(
+            view.fetched_git_refs_matching(&symbol.name.to_matcher(), &symbol.remote.to_matcher()),
+        )),
     }
 }
 
