@@ -515,6 +515,11 @@
                         }
                     ]
                 },
+                "fetch-depth": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Default depth used by Git fetch commands in an existing shallow repository"
+                },
                 "push": {
                     "description": "The remote(s) to which commits are pushed",
                     "default": "origin",

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::io;
+use std::num::NonZeroU32;
 
 use clap_complete::ArgValueCandidates;
 use itertools::Itertools as _;
@@ -121,6 +122,13 @@ pub struct GitFetchArgs {
     /// Fetch from all remotes
     #[arg(long, conflicts_with = "remotes")]
     all_remotes: bool,
+
+    /// Limit fetching to the specified number of commits from each tip
+    ///
+    /// In an existing shallow repository, this defaults to the
+    /// `git.fetch-depth` setting when configured.
+    #[arg(long)]
+    depth: Option<NonZeroU32>,
 }
 
 #[tracing::instrument(skip_all)]
@@ -201,12 +209,9 @@ pub async fn cmd_git_fetch(
     }
 
     let git_settings = GitSettings::from_settings(tx.settings())?;
+    let depth = super::get_git_fetch_depth(tx.settings(), tx.repo().store(), args.depth)?;
     let import_options = load_git_import_options(ui, &git_settings, &remote_settings)?;
-    let mut git_fetch = GitFetch::new(
-        tx.repo_mut(),
-        git_settings.to_subprocess_options(),
-        &import_options,
-    )?;
+    let index_store = tx.repo().base_repo().index_store().clone();
 
     let remote_names = matching_remotes
         .iter()
@@ -214,21 +219,34 @@ pub async fn cmd_git_fetch(
         .join(", ");
     writeln!(ui.status(), "Fetching from Git remotes: {remote_names}")?;
 
-    for (remote, ref_expr) in &remote_ref_exprs {
-        let mut callback = GitSubprocessUi::new(ui);
-        git_fetch.fetch(remote, ref_expr, &mut callback, None)?;
-    }
+    let mut shallow_boundary_changed = false;
+    let result: Result<(), CommandError> = async {
+        let mut git_fetch = GitFetch::new(
+            tx.repo_mut(),
+            git_settings.to_subprocess_options(),
+            &import_options,
+        )?;
+        let fetched = remote_ref_exprs.iter().try_for_each(|(remote, ref_expr)| {
+            git_fetch.fetch(remote, ref_expr, &mut GitSubprocessUi::new(ui), depth)
+        });
+        shallow_boundary_changed = git_fetch.shallow_boundary_changed();
+        fetched?;
+        let import_stats = git_fetch.import_refs().await?;
+        print_git_import_stats(ui, &tx, &import_stats)?;
 
-    let import_stats = git_fetch.import_refs().await?;
-    print_git_import_stats(ui, &tx, &import_stats)?;
-
-    if let Some(bookmark_expr) = &common_bookmark_expr {
-        warn_if_branches_not_found(ui, &tx, bookmark_expr, &matching_remotes)?;
+        if let Some(bookmark_expr) = &common_bookmark_expr {
+            warn_if_branches_not_found(ui, &tx, bookmark_expr, &matching_remotes)?;
+        }
+        // TODO: warn_if_tags_not_found()
+        tx.finish(ui, format!("fetch from git remote(s) {remote_names}"))
+            .await
     }
-    // TODO: warn_if_tags_not_found()
-    tx.finish(ui, format!("fetch from git remote(s) {remote_names}"))
-        .await?;
-    Ok(())
+    .await;
+    result.and(super::reinit_index_after_shallow_change(
+        ui,
+        index_store.as_ref(),
+        shallow_boundary_changed,
+    ))
 }
 
 fn warn_if_branches_not_found(
