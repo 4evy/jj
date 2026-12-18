@@ -14,20 +14,11 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::io;
-use std::time::Duration;
 
 use bstr::ByteSlice as _;
-use crossterm::ExecutableCommand as _;
-use crossterm::event::Event;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
-use crossterm::event::{self};
-use crossterm::terminal::EnterAlternateScreen;
-use crossterm::terminal::LeaveAlternateScreen;
-use crossterm::terminal::disable_raw_mode;
-use crossterm::terminal::enable_raw_mode;
 use futures::StreamExt as _;
 use futures::TryStreamExt as _;
 use futures::future::try_join_all;
@@ -41,18 +32,11 @@ use jj_lib::repo::MutableRepo;
 use jj_lib::repo::Repo as _;
 use jj_lib::revset::RevsetStreamExt as _;
 use jj_lib::rewrite::CommitRewriter;
-use ratatui::Terminal;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Constraint;
-use ratatui::layout::Direction;
 use ratatui::layout::Layout;
 use ratatui::layout::Offset;
 use ratatui::layout::Rect;
-use ratatui::prelude::CrosstermBackend;
-use ratatui::style::Color;
-use ratatui::style::Style;
-use ratatui::text::Line;
-use ratatui::text::Span;
 use ratatui::text::Text;
 use ratatui::widgets::Widget as _;
 use renderdag::Ancestor;
@@ -64,11 +48,12 @@ use crate::cli_util::CommandHelper;
 use crate::cli_util::RevisionArg;
 use crate::cli_util::short_commit_hash;
 use crate::command_error::CommandError;
-use crate::command_error::internal_error;
 use crate::command_error::user_error;
 use crate::complete;
 use crate::formatter::FormatterExt as _;
 use crate::templater::TemplateRenderer;
+use crate::tui_util;
+use crate::tui_util::Action;
 use crate::ui::Ui;
 
 /// Interactively arrange the commit graph.
@@ -138,8 +123,7 @@ pub(crate) async fn cmd_arrange(
         return Ok(());
     }
 
-    let mut state = State::new(commits, external_children).await?;
-    state.update_commit_order();
+    let state = State::new(commits, external_children).await?;
 
     // TODO(https://github.com/ratatui/ansi-to-tui/issues/82): Hyperlinks do not
     // work in ratatui (the hyperlink and the rest of its line are completely
@@ -155,19 +139,7 @@ pub(crate) async fn cmd_arrange(
         .parse_commit_template(ui, &template_string)?
         .labeled(["commit"]);
 
-    // Set up the terminal and ensure it is restored on early return.
-    io::stdout().execute(EnterAlternateScreen)?;
-    let run = || -> Result<_, CommandError> {
-        enable_raw_mode()?;
-        let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-        terminal.clear()?;
-        run_tui(ui, &mut terminal, template, state)
-    };
-    let result = run();
-    disable_raw_mode().ok();
-    io::stdout().execute(LeaveAlternateScreen).ok();
-
-    if let Some(new_state) = result? {
+    if let Some(new_state) = run_tui(ui, template, state)? {
         let mut tx = workspace_command.start_transaction();
         let rewrites = new_state.to_rewrite_plan();
         rewrites.execute(tx.repo_mut()).await?;
@@ -273,10 +245,6 @@ impl State {
         };
         state.update_commit_order();
         Ok(state)
-    }
-
-    fn is_valid(&self) -> bool {
-        true
     }
 
     fn current_id(&self) -> &CommitId {
@@ -479,11 +447,10 @@ impl RewritePlan {
     }
 }
 
-fn run_tui<B: ratatui::backend::Backend>(
-    ui: &mut Ui,
-    terminal: &mut Terminal<B>,
+fn run_tui(
+    ui: &Ui,
     template: TemplateRenderer<Commit>,
-    mut state: State,
+    state: State,
 ) -> Result<Option<State>, CommandError> {
     let help_items = [
         ("↓/j", "down"),
@@ -495,15 +462,7 @@ fn run_tui<B: ratatui::backend::Backend>(
         ("c", "confirm"),
         ("q", "quit"),
     ];
-    let mut help_spans = Vec::new();
-    for (i, (key, desc)) in help_items.iter().enumerate() {
-        if i > 0 {
-            help_spans.push(Span::raw(" • "));
-        }
-        help_spans.push(Span::styled(*key, Style::default().fg(Color::Magenta)));
-        help_spans.push(Span::raw(format!(" {desc}")));
-    }
-    let help_line = Line::from(help_spans);
+    let help_line = tui_util::key_help_line(&help_items);
 
     let render_commit = |commit: &Commit, is_context_node: bool| {
         let mut text_lines = vec![];
@@ -519,57 +478,22 @@ fn run_tui<B: ratatui::backend::Backend>(
         text_lines
     };
 
-    loop {
-        terminal
-            .draw(|frame| {
-                let layout = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([Constraint::Fill(1), Constraint::Length(1)])
-                    .split(frame.area());
-                let main_area = layout[0];
-                let help_area = layout[1];
-                state.clamp_scroll(main_area.height);
-                render(&state, render_commit, frame.buffer_mut(), main_area);
-                frame.render_widget(&help_line, help_area);
-            })
-            .map_err(|e| internal_error(format!("Failed to draw TUI: {e}")))?;
-
-        // Wait for an event. If multiple events arrived while we were drawing, then
-        // we will handle them all in this loop before redrawing, so we don't redraw
-        // once per key press when the user types faster than we can draw.
-        let read_error = |e| internal_error(format!("Failed to read TUI events: {e}"));
-        loop {
-            let event = event::read().map_err(read_error)?;
-            // On Windows, we get Press and Release (and maybe Repeat) events, but on Linux
-            // we only get Press.
-            if let Event::Key(key_event) = event
-                && !key_event.is_release()
-            {
-                match (key_event.code, key_event.modifiers) {
-                    (KeyCode::Char('q'), KeyModifiers::NONE)
-                    | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                        return Ok(None);
-                    }
-                    (KeyCode::Char('c'), KeyModifiers::NONE) => {
-                        return Ok(Some(state));
-                    }
-                    _ => {}
-                }
-                let new_state = handle_key_event(key_event, state.clone());
-                if new_state != state && new_state.is_valid() {
-                    state = new_state;
-                    state.update_commit_order();
-                }
-            }
-            if !event::poll(Duration::ZERO).map_err(read_error)? {
-                break;
-            }
-        }
-    }
+    tui_util::run(
+        state,
+        |frame, state| {
+            let [main_area, help_area] =
+                Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
+            state.clamp_scroll(main_area.height);
+            render(state, render_commit, frame.buffer_mut(), main_area);
+            frame.render_widget(&help_line, help_area);
+        },
+        handle_key_event,
+    )
 }
 
-fn handle_key_event(event: KeyEvent, mut state: State) -> State {
+fn handle_key_event(event: KeyEvent, state: &mut State) -> Action {
     match (event.code, event.modifiers) {
+        (KeyCode::Char('c'), KeyModifiers::NONE) => return Action::Submit,
         (KeyCode::Down | KeyCode::Char('j'), KeyModifiers::NONE)
             if state.current_selection + 1 < state.current_order.len() =>
         {
@@ -588,13 +512,15 @@ fn handle_key_event(event: KeyEvent, mut state: State) -> State {
         }
         (KeyCode::Down | KeyCode::Char('J'), KeyModifiers::SHIFT) => {
             state.swap_selection_down();
+            state.update_commit_order();
         }
         (KeyCode::Up | KeyCode::Char('K'), KeyModifiers::SHIFT) => {
             state.swap_selection_up();
+            state.update_commit_order();
         }
         _ => {}
     }
-    state
+    Action::Continue
 }
 
 fn render(
@@ -616,6 +542,9 @@ fn render(
         .chain(state.external_parents.iter())
         .skip(state.scroll_top);
     for id in commits_to_render {
+        if row_area.is_empty() {
+            break;
+        }
         // TODO: Make the graph column width depend on what's needed to render the
         // graph.
         let row_layout = Layout::horizontal([
