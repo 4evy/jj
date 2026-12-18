@@ -16,14 +16,18 @@ use std::collections::HashSet;
 
 use clap_complete::ArgValueCompleter;
 use futures::TryStreamExt as _;
+use jj_lib::backend::CommitId;
+use jj_lib::backend::Signature;
 use jj_lib::backend::Timestamp;
 use jj_lib::commit::Commit;
 use jj_lib::object_id::ObjectId as _;
+use jj_lib::settings::SignBehavior;
 use jj_lib::time_util::parse_datetime;
 use tracing::instrument;
 
 use crate::cli_util::CommandHelper;
 use crate::cli_util::RevisionArg;
+use crate::cli_util::WorkspaceCommandHelper;
 use crate::cli_util::print_updated_commits;
 use crate::command_error::CommandError;
 use crate::complete;
@@ -48,6 +52,12 @@ pub(crate) struct MetaeditArgs {
     #[arg(add = ArgValueCompleter::new(complete::revset_expression_mutable))]
     revisions_opt: Vec<RevisionArg>,
 
+    #[command(flatten)]
+    edit_args: CommitEditArgs,
+}
+
+#[derive(clap::Args, Clone, Debug, Default)]
+struct CommitEditArgs {
     /// Generate a new change-id
     ///
     /// This generates a new change-id for the revision.
@@ -108,7 +118,7 @@ pub(crate) struct MetaeditArgs {
     /// [RFC3339]: https://datatracker.ietf.org/doc/html/rfc3339
     #[arg(
         long,
-        conflicts_with_all = ["update_author_timestamp", "timestamp"],
+        conflicts_with = "update_author_timestamp",
         value_parser = parse_datetime
     )]
     author_timestamp: Option<Timestamp>,
@@ -137,7 +147,7 @@ pub(crate) struct MetaeditArgs {
     /// [RFC2822]: https://datatracker.ietf.org/doc/html/rfc2822
     ///
     /// [RFC3339]: https://datatracker.ietf.org/doc/html/rfc3339
-    #[arg(long, conflicts_with = "timestamp", value_parser = parse_datetime)]
+    #[arg(long, value_parser = parse_datetime)]
     committer_timestamp: Option<Timestamp>,
 
     /// Rewrite the commit, even if no other metadata changed
@@ -156,6 +166,12 @@ pub(crate) struct MetaeditArgs {
     /// $ JJ_USER='Foo Bar' JJ_EMAIL=foo@example.com jj metaedit --force-rewrite
     #[arg(long)]
     force_rewrite: bool,
+}
+
+#[derive(Clone, Copy)]
+enum EditMode {
+    Metaedit,
+    Redate { sign: bool },
 }
 
 #[instrument(skip_all)]
@@ -187,17 +203,53 @@ pub(crate) async fn cmd_metaedit(
         return Ok(());
     }
 
+    edit_commits(
+        ui,
+        &mut workspace_command,
+        commit_ids,
+        &args.edit_args,
+        EditMode::Metaedit,
+    )
+    .await
+}
+
+pub(super) async fn redate_commits(
+    ui: &mut Ui,
+    workspace_command: &mut WorkspaceCommandHelper,
+    commit_ids: Vec<CommitId>,
+    timestamp: Timestamp,
+    sign: bool,
+) -> Result<(), CommandError> {
+    let args = CommitEditArgs {
+        timestamp: Some(timestamp),
+        ..Default::default()
+    };
+    edit_commits(
+        ui,
+        workspace_command,
+        commit_ids,
+        &args,
+        EditMode::Redate { sign },
+    )
+    .await
+}
+
+async fn edit_commits(
+    ui: &Ui,
+    workspace_command: &mut WorkspaceCommandHelper,
+    commit_ids: Vec<CommitId>,
+    args: &CommitEditArgs,
+    mode: EditMode,
+) -> Result<(), CommandError> {
     let mut tx = workspace_command.start_transaction();
+    let action = match mode {
+        EditMode::Metaedit => "edit commit metadata for",
+        EditMode::Redate { .. } => "redate",
+    };
     let tx_description = match commit_ids.as_slice() {
         [] => unreachable!(),
-        [commit] => format!("edit commit metadata for commit {}", commit.hex()),
-        [first_commit, remaining_commits @ ..] => {
-            format!(
-                "edit commit metadata for commit {} and {} more",
-                first_commit.hex(),
-                remaining_commits.len()
-            )
-        }
+        [commit] => format!("{action} commit {}", commit.hex()),
+        [first, rest @ ..] => format!("{action} commit {} and {} more", first.hex(), rest.len()),
     };
 
     let new_description = args
@@ -216,79 +268,75 @@ pub(crate) async fn cmd_metaedit(
     // chain.
     tx.repo_mut()
         .transform_descendants(commit_ids, async |rewriter| {
-            if commit_ids_set.contains(rewriter.old_commit().id()) {
-                let mut rewrite = args.force_rewrite || rewriter.parents_changed();
+            if !commit_ids_set.contains(rewriter.old_commit().id()) {
+                if rewriter.parents_changed() {
+                    let builder = match mode {
+                        EditMode::Metaedit => rewriter.reparent().await,
+                        EditMode::Redate { .. } => rewriter.reparent_preserving_metadata().await,
+                    };
+                    builder.write().await?;
+                    num_reparented += 1;
+                }
+                return Ok(());
+            }
 
-                let old_author = rewriter.old_commit().author().clone();
-                let old_committer = rewriter.old_commit().committer().clone();
-                let mut commit_builder = rewriter.reparent().await;
-                let mut new_author = commit_builder.author().clone();
-                if let Some((name, email)) = args.author.clone() {
-                    new_author.name = name;
-                    new_author.email = email;
-                } else if args.update_author {
-                    new_author.name = commit_builder.committer().name.clone();
-                    new_author.email = commit_builder.committer().email.clone();
-                }
-                if args.update_author_timestamp {
-                    new_author.timestamp = commit_builder.committer().timestamp;
-                }
-                if let Some(author_date) = args.author_timestamp {
-                    new_author.timestamp = author_date;
-                }
-                if let Some(timestamp) = args.timestamp {
-                    new_author.timestamp = timestamp;
-                }
-                // If the old commit had an unset author, the commit builder
-                // may already have the author updated from the current config.
-                // Thus, compare to the actual old_author to correctly detect
-                // changes.
-                let author_identity_changed =
-                    new_author.name != old_author.name || new_author.email != old_author.email;
-                let author_timestamp_requested = args.update_author_timestamp
-                    || args.timestamp.is_some()
-                    || args.author_timestamp.is_some();
-                let author_timestamp_changed =
-                    author_timestamp_requested && new_author.timestamp != old_author.timestamp;
-                let should_set_author = author_identity_changed
-                    || (new_author.timestamp != commit_builder.author().timestamp
-                        && (author_timestamp_requested
-                            || new_author.timestamp != old_author.timestamp));
-                if should_set_author {
-                    commit_builder = commit_builder.set_author(new_author);
-                }
-                if author_identity_changed || author_timestamp_changed {
-                    rewrite = true;
-                }
+            let mut rewrite = args.force_rewrite || rewriter.parents_changed();
+            if matches!(mode, EditMode::Redate { sign: true }) {
+                rewrite |= !rewriter.old_commit().is_signed();
+            }
+            let old = rewriter.old_commit().store_commit().clone();
+            let mut builder = rewriter.reparent().await;
+            let author = builder.author();
+            let (name, email) = if let Some((name, email)) = &args.author {
+                (name, email)
+            } else if args.update_author {
+                (&builder.committer().name, &builder.committer().email)
+            } else {
+                (&author.name, &author.email)
+            };
+            let author_timestamp = args.timestamp.or(args.author_timestamp).or_else(|| {
+                args.update_author_timestamp
+                    .then(|| builder.committer().timestamp)
+            });
+            // The builder fills unset identities and refreshes discardable
+            // commits' dates. Only count an explicitly requested date change
+            rewrite |= name != &old.author.name || email != &old.author.email;
+            rewrite |= author_timestamp.is_some_and(|timestamp| timestamp != old.author.timestamp);
+            let timestamp = author_timestamp.unwrap_or(author.timestamp);
+            if name != &author.name || email != &author.email || timestamp != author.timestamp {
+                let author = Signature {
+                    name: name.clone(),
+                    email: email.clone(),
+                    timestamp,
+                };
+                builder = builder.set_author(author);
+            }
 
-                if let Some(timestamp) = args.timestamp.or(args.committer_timestamp) {
-                    let mut committer = commit_builder.committer().clone();
-                    committer.timestamp = timestamp;
-                    commit_builder = commit_builder.set_committer(committer);
-                    if timestamp != old_committer.timestamp {
-                        rewrite = true;
-                    }
-                }
-
-                if let Some(description) = &new_description
-                    && description != commit_builder.description()
-                {
-                    commit_builder = commit_builder.set_description(description);
-                    rewrite = true;
-                }
-
-                if args.update_change_id {
-                    commit_builder = commit_builder.generate_new_change_id();
-                    rewrite = true;
-                }
-
-                if rewrite {
-                    let new_commit = commit_builder.write().await?;
-                    modified.push(new_commit);
-                }
-            } else if rewriter.parents_changed() {
-                rewriter.reparent().await.write().await?;
-                num_reparented += 1;
+            if let Some(timestamp) = args.timestamp.or(args.committer_timestamp) {
+                rewrite |= timestamp != old.committer.timestamp;
+                let mut committer = builder.committer().clone();
+                committer.timestamp = timestamp;
+                builder = builder.set_committer(committer);
+            }
+            if let Some(description) = &new_description
+                && description != builder.description()
+            {
+                builder = builder.set_description(description);
+                rewrite = true;
+            }
+            if args.update_change_id {
+                builder = builder.generate_new_change_id();
+                rewrite = true;
+            }
+            if let EditMode::Redate { sign } = mode {
+                builder = builder.set_sign_behavior(if sign {
+                    SignBehavior::Force
+                } else {
+                    SignBehavior::Keep
+                });
+            }
+            if rewrite {
+                modified.push(builder.write().await?);
             }
             Ok(())
         })

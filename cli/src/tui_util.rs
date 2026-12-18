@@ -41,6 +41,7 @@ use crate::command_error::CommandError;
 pub(crate) enum Action {
     Continue,
     Submit,
+    Cancel,
 }
 
 /// Formats the common key-and-description footer used by terminal UIs.
@@ -89,6 +90,7 @@ pub(crate) fn run<T>(
                 match handle_key(key, &mut state) {
                     Action::Continue => {}
                     Action::Submit => return Ok(Some(state)),
+                    Action::Cancel => return Ok(None),
                 }
             }
             if !event::poll(Duration::ZERO)? {
