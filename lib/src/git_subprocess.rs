@@ -37,10 +37,10 @@ use thiserror::Error;
 
 use crate::git::GitPushOptions;
 use crate::git::GitPushStats;
+use crate::git::GitRefUpdate;
 use crate::git::GitSubprocessOptions;
 use crate::git::NegativeRefSpec;
 use crate::git::RefSpec;
-use crate::git::RefToPush;
 
 // * 2.29.0 introduced `git fetch --no-write-fetch-head`
 // * 2.40 still receives security patches (latest one was in Jan/2025)
@@ -225,18 +225,14 @@ impl GitSubprocessContext {
         Ok(maybe_branch.map(Into::into))
     }
 
-    /// Push references to git
+    /// Pushes references to Git.
     ///
-    /// All pushes are forced, using --force-with-lease to perform a test&set
-    /// operation on the remote repository
-    ///
-    /// Return tuple with
-    ///     1. refs that failed to push
-    ///     2. refs that succeeded to push
+    /// Updates with expected locations use `--force-with-lease` to perform a
+    /// test-and-set operation. Other updates use forced refspecs.
     pub(crate) fn spawn_push(
         &self,
         remote_name: &RemoteName,
-        references: &[RefToPush],
+        references: &[GitRefUpdate],
         callback: &mut dyn GitSubprocessCallback,
         options: &GitPushOptions,
     ) -> Result<GitPushStats, GitSubprocessError> {
@@ -281,19 +277,9 @@ impl GitSubprocessContext {
                 .iter()
                 .map(|option| format!("--push-option={option}")),
         );
-        command.args(
-            references
-                .iter()
-                .map(|reference| format!("--force-with-lease={}", reference.to_git_lease())),
-        );
+        command.args(references.iter().filter_map(GitRefUpdate::lease_arg));
         command.args(["--", remote_name.as_str()]);
-        // with --force-with-lease we cannot have the forced refspec,
-        // as it ignores the lease
-        command.args(
-            references
-                .iter()
-                .map(|r| r.refspec.to_git_format_not_forced()),
-        );
+        command.args(references.iter().map(GitRefUpdate::refspec));
 
         let output = wait_with_progress(self.spawn_cmd(command)?, callback)?;
 
@@ -678,7 +664,11 @@ fn parse_ref_pushes(stdout: &[u8]) -> Result<GitPushStats, GitSubprocessError> {
             //  - for a successfully deleted ref
             //  * for a successfully pushed new ref
             //  =  for a ref that was up to date and did not need pushing.
-            b"+" | b"-" | b"*" | b"=" | b" " => {
+            b"=" => {
+                push_stats.up_to_date.push(reference.clone());
+                push_stats.pushed.push(reference);
+            }
+            b"+" | b"-" | b"*" | b" " => {
                 push_stats.pushed.push(reference);
             }
             // ! for a ref that was rejected or failed to push; and
@@ -1315,6 +1305,7 @@ Done";
         assert!(parse_ref_pushes(SAMPLE_NO_REMOTE_TRACKING_BRANCH_ERROR).is_err());
         let GitPushStats {
             pushed,
+            up_to_date,
             rejected,
             remote_rejected,
         } = parse_ref_pushes(SAMPLE_PUSH_REFS_PORCELAIN_OUTPUT).unwrap();
@@ -1328,6 +1319,10 @@ Done";
                 "refs/heads/bookmark5",
             ]
             .map(GitRefNameBuf::from)
+        );
+        assert_eq!(
+            up_to_date,
+            ["refs/heads/bookmark5"].map(GitRefNameBuf::from)
         );
         assert_eq!(
             rejected,

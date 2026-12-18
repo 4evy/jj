@@ -309,6 +309,13 @@ impl_name_type!(RefNameBuf, RefName);
 impl_name_type!(RemoteNameBuf, RemoteName);
 impl_name_type!(WorkspaceNameBuf, WorkspaceName);
 
+impl GitRefName {
+    /// Constructs a remote symbol using the fully qualified Git ref name
+    pub fn to_remote_symbol<'a>(&'a self, remote: &'a RemoteName) -> RemoteRefSymbol<'a> {
+        RefName::new(self.as_str()).to_remote_symbol(remote)
+    }
+}
+
 impl RefName {
     /// Constructs a remote symbol with this local name.
     pub fn to_remote_symbol<'a>(&'a self, remote: &'a RemoteName) -> RemoteRefSymbol<'a> {

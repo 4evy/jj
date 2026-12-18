@@ -32,10 +32,9 @@ use jj_lib::str_util::StringExpression;
 use crate::cli_util::CommandHelper;
 use crate::cli_util::WorkspaceCommandTransaction;
 use crate::command_error::CommandError;
-use crate::command_error::user_error;
 use crate::complete;
 use crate::git_util::GitSubprocessUi;
-use crate::git_util::get_default_fetch_remotes;
+use crate::git_util::RemoteAction;
 use crate::git_util::load_git_import_options;
 use crate::git_util::print_git_import_stats;
 use crate::revset_util::parse_remote_fetch_bookmarks;
@@ -132,36 +131,16 @@ pub async fn cmd_git_fetch(
 ) -> Result<(), CommandError> {
     let mut workspace_command = command.workspace_helper(ui).await?;
     let remote_expr = if args.all_remotes {
-        StringExpression::all()
-    } else if let Some(remotes) = &args.remotes {
-        parse_union_name_patterns(ui, remotes)?
+        Some(StringExpression::all())
     } else {
-        get_default_fetch_remotes(ui, &workspace_command)?
+        args.remotes
+            .as_ref()
+            .map(|names| parse_union_name_patterns(ui, names))
+            .transpose()?
     };
-    let remote_matcher = remote_expr.to_matcher();
-
     let all_remotes = git::get_all_remote_names(workspace_command.repo().store())?;
-    let matching_remotes: Vec<&RemoteName> = all_remotes
-        .iter()
-        .filter(|r| remote_matcher.is_match(r.as_str()))
-        .map(AsRef::as_ref)
-        .collect();
-    let mut unmatched_remotes = remote_expr
-        .exact_strings()
-        .map(RemoteName::new)
-        // do linear search. all_remotes should be small.
-        .filter(|&name| all_remotes.iter().all(|r| r != name))
-        .peekable();
-    if unmatched_remotes.peek().is_some() {
-        writeln!(
-            ui.warning_default(),
-            "No matching remotes for names: {}",
-            unmatched_remotes.map(|name| name.as_symbol()).join(", ")
-        )?;
-    }
-    if matching_remotes.is_empty() {
-        return Err(user_error("No git remotes to fetch from"));
-    }
+    let matching_remotes =
+        RemoteAction::Fetch.matching_remotes(ui, &workspace_command, &all_remotes, remote_expr)?;
 
     let mut tx = workspace_command.start_transaction();
     let remote_settings = tx.settings().remote_settings()?;

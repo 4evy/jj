@@ -21,12 +21,10 @@ use jj_lib::ref_name::RemoteNameBuf;
 use jj_lib::repo::Repo as _;
 
 use crate::cli_util::CommandHelper;
-use crate::cli_util::WorkspaceCommandHelper;
 use crate::command_error::CommandError;
-use crate::command_error::user_error;
 use crate::complete;
 use crate::git_util::GitSubprocessUi;
-use crate::git_util::get_default_fetch_remotes;
+use crate::git_util::RemoteAction;
 use crate::ui::Ui;
 
 /// Fetch raw refs or full commit IDs from a Git remote
@@ -58,10 +56,12 @@ pub async fn cmd_git_ref_fetch(
     args: &GitRefFetchArgs,
 ) -> Result<(), CommandError> {
     let mut workspace_command = command.workspace_helper(ui).await?;
-    let remote_name = if let Some(remote_name) = &args.remote {
-        remote_name.clone()
+    let default_remote;
+    let remote_name = if let Some(remote) = &args.remote {
+        remote
     } else {
-        get_default_fetch_remote(ui, &workspace_command)?
+        default_remote = RemoteAction::Fetch.single_default(ui, &workspace_command)?;
+        &default_remote
     };
     let mut tx = workspace_command.start_transaction();
     let git_settings = GitSettings::from_settings(tx.settings())?;
@@ -95,24 +95,4 @@ pub async fn cmd_git_ref_fetch(
     )
     .await?;
     Ok(())
-}
-
-fn get_default_fetch_remote(
-    ui: &Ui,
-    workspace_command: &WorkspaceCommandHelper,
-) -> Result<RemoteNameBuf, CommandError> {
-    let remote_expr = get_default_fetch_remotes(ui, workspace_command)?;
-    let remote_matcher = remote_expr.to_matcher();
-    match git::get_all_remote_names(workspace_command.repo().store())?
-        .into_iter()
-        .filter(|remote| remote_matcher.is_match(remote.as_str()))
-        .at_most_one()
-    {
-        Ok(None) => Err(user_error("No git remotes to fetch from")),
-        Ok(Some(remote)) => Ok(remote),
-        Err(_) => Err(
-            user_error("Default git fetch configuration matches multiple remotes")
-                .hinted("Use `--remote` to select one remote for `jj git ref fetch`."),
-        ),
-    }
 }

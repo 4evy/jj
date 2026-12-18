@@ -29,7 +29,6 @@ use indexmap::IndexSet;
 use itertools::Itertools as _;
 use jj_lib::backend::CommitId;
 use jj_lib::commit::Commit;
-use jj_lib::config::ConfigGetResultExt as _;
 use jj_lib::git;
 use jj_lib::git::GitPushOptions;
 use jj_lib::git::GitPushRefTargets;
@@ -76,7 +75,7 @@ use crate::command_error::user_error_with_message;
 use crate::complete;
 use crate::formatter::Formatter;
 use crate::git_util::GitSubprocessUi;
-use crate::git_util::get_single_remote;
+use crate::git_util::RemoteAction;
 use crate::git_util::print_push_stats;
 use crate::progress::ProgressWriter;
 use crate::revset_util::parse_bookmark_name;
@@ -265,8 +264,6 @@ fn make_updates_term<'a>(ref_updates: impl IntoIterator<Item = &'a GitPushRefTar
         .join(", ")
 }
 
-const DEFAULT_REMOTE: &RemoteName = RemoteName::new("origin");
-
 const TX_DESC_PUSH: &str = "push ";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -289,35 +286,14 @@ pub async fn cmd_git_push(
     }
     let mut workspace_command = command.workspace_helper(ui).await?;
 
-    let remote_expr = if let Some(remotes) = &args.remotes {
-        parse_union_name_patterns(ui, remotes)?
-    } else {
-        get_default_push_remotes(ui, &workspace_command)?
-    };
-    let remote_matcher = remote_expr.to_matcher();
-
+    let remote_expr = args
+        .remotes
+        .as_ref()
+        .map(|names| parse_union_name_patterns(ui, names))
+        .transpose()?;
     let all_remotes = git::get_all_remote_names(workspace_command.repo().store())?;
-    let matching_remotes = all_remotes
-        .iter()
-        .filter(|r| remote_matcher.is_match(r.as_str()))
-        .map(AsRef::as_ref)
-        .collect_vec();
-    let mut unmatched_remotes = remote_expr
-        .exact_strings()
-        .map(RemoteName::new)
-        // do linear search. all_remotes should be small.
-        .filter(|&name| all_remotes.iter().all(|r| r != name))
-        .peekable();
-    if unmatched_remotes.peek().is_some() {
-        writeln!(
-            ui.warning_default(),
-            "No matching remotes for names: {}",
-            unmatched_remotes.map(|name| name.as_symbol()).join(", ")
-        )?;
-    }
-    if matching_remotes.is_empty() {
-        return Err(user_error("No git remotes to push to"));
-    }
+    let matching_remotes =
+        RemoteAction::Push.matching_remotes(ui, &workspace_command, &all_remotes, remote_expr)?;
 
     let mut tx = workspace_command.start_transaction();
     let mut by_remote = Vec::with_capacity(matching_remotes.len());
@@ -1129,31 +1105,6 @@ async fn print_commits_ready_to_push(
         }
     }
     Ok(())
-}
-
-fn get_default_push_remotes(
-    ui: &Ui,
-    workspace_command: &WorkspaceCommandHelper,
-) -> Result<StringExpression, CommandError> {
-    const KEY: &str = "git.push";
-    let settings = workspace_command.settings();
-    if let Ok(remotes) = settings.get::<Vec<String>>(KEY) {
-        parse_union_name_patterns(ui, &remotes)
-    } else if let Some(remote) = settings.get_string(KEY).optional()? {
-        parse_union_name_patterns(ui, [&remote])
-    } else if let Some(remote) = get_single_remote(workspace_command.repo().store())? {
-        // if nothing was explicitly configured, try to guess
-        if remote != DEFAULT_REMOTE {
-            writeln!(
-                ui.hint_default(),
-                "Pushing to the only existing remote: {remote}",
-                remote = remote.as_symbol()
-            )?;
-        }
-        Ok(StringExpression::exact(remote))
-    } else {
-        Ok(StringExpression::exact(DEFAULT_REMOTE))
-    }
 }
 
 #[derive(Clone, Debug)]

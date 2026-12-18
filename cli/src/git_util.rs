@@ -68,41 +68,111 @@ use crate::revset_util::parse_union_name_patterns;
 use crate::ui::ProgressOutput;
 use crate::ui::Ui;
 
-const DEFAULT_FETCH_REMOTE: &RemoteName = RemoteName::new("origin");
+#[derive(Clone, Copy)]
+pub(crate) enum RemoteAction {
+    Fetch,
+    Push,
+}
 
-pub fn get_default_fetch_remotes(
-    ui: &Ui,
-    workspace_command: &WorkspaceCommandHelper,
-) -> Result<StringExpression, CommandError> {
-    const KEY: &str = "git.fetch";
-    let settings = workspace_command.settings();
-    if let Ok(remotes) = settings.get::<Vec<String>>(KEY) {
-        parse_union_name_patterns(ui, &remotes)
-    } else if let Some(remote) = settings.get_string(KEY).optional()? {
-        parse_union_name_patterns(ui, [&remote])
-    } else if let Some(remote) = get_single_remote(workspace_command.repo().store())? {
-        // if nothing was explicitly configured, try to guess
-        if remote != DEFAULT_FETCH_REMOTE {
+impl RemoteAction {
+    fn default_expression(
+        self,
+        ui: &Ui,
+        workspace_command: &WorkspaceCommandHelper,
+        remotes: &[RemoteNameBuf],
+    ) -> Result<StringExpression, CommandError> {
+        const DEFAULT_REMOTE: &RemoteName = RemoteName::new("origin");
+        let (key, action) = match self {
+            Self::Fetch => ("git.fetch", "Fetching from"),
+            Self::Push => ("git.push", "Pushing to"),
+        };
+        let settings = workspace_command.settings();
+        if let Ok(patterns) = settings.get::<Vec<String>>(key) {
+            return parse_union_name_patterns(ui, patterns);
+        }
+        if let Some(pattern) = settings.get_string(key).optional()? {
+            return parse_union_name_patterns(ui, [pattern]);
+        }
+
+        let [remote] = remotes else {
+            return Ok(StringExpression::exact(DEFAULT_REMOTE));
+        };
+        if remote != DEFAULT_REMOTE {
             writeln!(
                 ui.hint_default(),
-                "Fetching from the only existing remote: {remote}",
-                remote = remote.as_symbol()
+                "{action} the only existing remote: {}",
+                remote.as_symbol()
             )?;
         }
         Ok(StringExpression::exact(remote))
-    } else {
-        Ok(StringExpression::exact(DEFAULT_FETCH_REMOTE))
     }
-}
 
-pub fn get_single_remote(
-    store: &Store,
-) -> Result<Option<RemoteNameBuf>, git::UnexpectedGitBackendError> {
-    let mut names = git::get_all_remote_names(store)?;
-    Ok(match names.len() {
-        1 => names.pop(),
-        _ => None,
-    })
+    /// Resolve regular fetch/push patterns, reporting unmatched literal names
+    pub fn matching_remotes<'a>(
+        self,
+        ui: &Ui,
+        workspace_command: &WorkspaceCommandHelper,
+        remotes: &'a [RemoteNameBuf],
+        expression: Option<StringExpression>,
+    ) -> Result<Vec<&'a RemoteName>, CommandError> {
+        let expression = match expression {
+            Some(expr) => expr,
+            None => self.default_expression(ui, workspace_command, remotes)?,
+        };
+        let mut unmatched = expression
+            .exact_strings()
+            .map(RemoteName::new)
+            .filter(|&name| remotes.iter().all(|r| r != name))
+            .peekable();
+        if unmatched.peek().is_some() {
+            writeln!(
+                ui.warning_default(),
+                "No matching remotes for names: {}",
+                unmatched.map(|name| name.as_symbol()).join(", ")
+            )?;
+        }
+        let matcher = expression.to_matcher();
+        let matched = remotes
+            .iter()
+            .filter(|remote| matcher.is_match(remote.as_str()))
+            .map(AsRef::as_ref)
+            .collect_vec();
+        if matched.is_empty() {
+            return Err(user_error(match self {
+                Self::Fetch => "No git remotes to fetch from",
+                Self::Push => "No git remotes to push to",
+            }));
+        }
+        Ok(matched)
+    }
+
+    /// Raw ref commands require exactly one default remote
+    pub fn single_default(
+        self,
+        ui: &Ui,
+        workspace_command: &WorkspaceCommandHelper,
+    ) -> Result<RemoteNameBuf, CommandError> {
+        let remotes = git::get_all_remote_names(workspace_command.repo().store())?;
+        let matcher = self
+            .default_expression(ui, workspace_command, &remotes)?
+            .to_matcher();
+        let matched = remotes
+            .into_iter()
+            .filter(|remote| matcher.is_match(remote.as_str()))
+            .at_most_one();
+        match (self, matched) {
+            (_, Ok(Some(remote))) => Ok(remote),
+            (Self::Fetch, Ok(None)) => Err(user_error("No git remotes to fetch from")),
+            (Self::Fetch, Err(_)) => Err(user_error(
+                "Default git fetch configuration matches multiple remotes",
+            )
+            .hinted("Use `--remote` to select one remote for `jj git ref fetch`.")),
+            (Self::Push, Ok(None)) => Err(user_error("No matching push remote; specify --remote")),
+            (Self::Push, Err(_)) => {
+                Err(user_error("Multiple push remotes match; specify --remote"))
+            }
+        }
+    }
 }
 
 /// Parses user-specified remote URL or path to absolute form.
@@ -534,6 +604,32 @@ pub fn print_git_export_stats(ui: &Ui, stats: &GitExportStats) -> Result<(), std
 }
 
 pub fn print_push_stats(ui: &Ui, stats: &GitPushStats) -> io::Result<()> {
+    print_push_stats_with_hints(
+        ui,
+        stats,
+        "Try fetching from the remote, then make the bookmark point to where you want it to be, \
+         and push again.",
+        "Try checking if you have permission to push to all the bookmarks.",
+    )
+}
+
+/// Prints the result of pushing a raw Git ref.
+pub fn print_git_ref_push_stats(ui: &Ui, stats: &GitPushStats) -> io::Result<()> {
+    print_push_stats_with_hints(
+        ui,
+        stats,
+        "Retry with `--expected-at=<OBJECT_ID>` set to the remote ref's current object ID, or use \
+         `--force` to push unconditionally.",
+        "Check that you have permission to push to this Git ref.",
+    )
+}
+
+fn print_push_stats_with_hints(
+    ui: &Ui,
+    stats: &GitPushStats,
+    rejected_hint: &str,
+    remote_rejected_hint: &str,
+) -> io::Result<()> {
     if !stats.rejected.is_empty() {
         writeln!(
             ui.warning_default(),
@@ -549,11 +645,7 @@ pub fn print_push_stats(ui: &Ui, stats: &GitPushStats) -> io::Result<()> {
             writeln!(formatter)?;
         }
         drop(formatter);
-        writeln!(
-            ui.hint_default(),
-            "Try fetching from the remote, then make the bookmark point to where you want it to \
-             be, and push again.",
-        )?;
+        writeln!(ui.hint_default(), "{rejected_hint}")?;
     }
     if !stats.remote_rejected.is_empty() {
         writeln!(
@@ -570,10 +662,7 @@ pub fn print_push_stats(ui: &Ui, stats: &GitPushStats) -> io::Result<()> {
             writeln!(formatter)?;
         }
         drop(formatter);
-        writeln!(
-            ui.hint_default(),
-            "Try checking if you have permission to push to all the bookmarks."
-        )?;
+        writeln!(ui.hint_default(), "{remote_rejected_hint}")?;
     }
     Ok(())
 }

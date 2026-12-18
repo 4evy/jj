@@ -228,6 +228,11 @@ pub enum GitRefKind {
 pub struct GitPushStats {
     /// reference accepted by the remote
     pub pushed: Vec<GitRefNameBuf>,
+    /// References that already pointed to the requested target.
+    ///
+    /// These references are also included in `pushed` because the requested
+    /// state was accepted by the remote.
+    pub up_to_date: Vec<GitRefNameBuf>,
     /// rejected reference, due to lease failure, with an optional reason
     pub rejected: Vec<(GitRefNameBuf, Option<String>)>,
     /// reference rejected by the remote, with an optional reason
@@ -253,57 +258,23 @@ impl<'a: 'b, 'b> Borrow<RemoteRefSymbol<'b>> for RemoteRefKey<'a> {
     }
 }
 
-/// Representation of a Git refspec
-///
-/// It is often the case that we need only parts of the refspec,
-/// Passing strings around and repeatedly parsing them is sub-optimal, confusing
-/// and error prone
+/// A positive fetch refspec. Either side can be a pattern rather than a ref name
 #[derive(Debug, Hash, PartialEq, Eq)]
 pub(crate) struct RefSpec {
-    forced: bool,
-    // Source and destination may be fully-qualified ref name, glob pattern, or
-    // object ID. The GitRefNameBuf type shouldn't be used.
-    source: Option<String>,
+    source: String,
     destination: String,
 }
 
 impl RefSpec {
     fn forced(source: impl Into<String>, destination: impl Into<String>) -> Self {
         Self {
-            forced: true,
-            source: Some(source.into()),
-            destination: destination.into(),
-        }
-    }
-
-    fn delete(destination: impl Into<String>) -> Self {
-        // We don't force push on branch deletion
-        Self {
-            forced: false,
-            source: None,
+            source: source.into(),
             destination: destination.into(),
         }
     }
 
     pub(crate) fn to_git_format(&self) -> String {
-        format!(
-            "{}{}",
-            if self.forced { "+" } else { "" },
-            self.to_git_format_not_forced()
-        )
-    }
-
-    /// Format git refspec without the leading force flag '+'
-    ///
-    /// When independently setting --force-with-lease, having the
-    /// leading flag overrides the lease, so we need to print it
-    /// without it
-    pub(crate) fn to_git_format_not_forced(&self) -> String {
-        if let Some(s) = &self.source {
-            format!("{}:{}", s, self.destination)
-        } else {
-            format!(":{}", self.destination)
-        }
+        format!("+{}:{}", self.source, self.destination)
     }
 }
 
@@ -323,43 +294,6 @@ impl NegativeRefSpec {
 
     pub(crate) fn to_git_format(&self) -> String {
         format!("^{}", self.source)
-    }
-}
-
-/// Helper struct that matches a refspec with its expected location in the
-/// remote it's being pushed to
-pub(crate) struct RefToPush<'a> {
-    pub(crate) refspec: &'a RefSpec,
-    pub(crate) expected_location: Option<&'a gix::oid>,
-}
-
-impl<'a> RefToPush<'a> {
-    fn new(
-        refspec: &'a RefSpec,
-        expected_locations: &'a HashMap<&GitRefName, Option<&gix::oid>>,
-    ) -> Self {
-        let expected_location = *expected_locations
-            .get(GitRefName::new(&refspec.destination))
-            .expect(
-                "The refspecs and the expected locations were both constructed from the same \
-                 source of truth. This means the lookup should always work.",
-            );
-
-        Self {
-            refspec,
-            expected_location,
-        }
-    }
-
-    pub(crate) fn to_git_lease(&self) -> String {
-        format!(
-            "{}:{}",
-            self.refspec.destination,
-            self.expected_location
-                .map(|x| x.to_string())
-                .as_deref()
-                .unwrap_or("")
-        )
     }
 }
 
@@ -3620,9 +3554,7 @@ impl<'a> GitFetch<'a> {
                 GitFetchStatus::NoRemoteRef(failing_refspec) => failing_refspec,
             };
             tracing::debug!(failing_refspec, "failed to fetch ref");
-            for refspec in
-                remaining_refspecs.extract_if(.., |r| r.source.as_ref() == Some(&failing_refspec))
-            {
+            for refspec in remaining_refspecs.extract_if(.., |r| r.source == failing_refspec) {
                 // Even with --prune, an explicit ref won't be deleted during fetch.
                 if let Some(git_ref) = self
                     .git_repo
@@ -3830,15 +3762,63 @@ pub struct GitPushRefTargets {
     pub tags: Vec<(RefNameBuf, Diff<Option<CommitId>>)>,
 }
 
-/// Git ref to push, with its expected and new targets.
+/// A raw Git ref update and its safety policy.
 pub struct GitRefUpdate {
     /// Fully qualified Git ref name, such as `refs/heads/main`.
-    pub qualified_name: GitRefNameBuf,
-    /// Expected position on the remote and new position to push.
-    ///
-    /// The expected position is sourced from the local remote-tracking branch.
-    /// This should be `None` if we expect the ref to not exist on the remote.
-    pub targets: Diff<Option<gix::ObjectId>>,
+    full_name: GitRefNameBuf,
+    mode: GitRefUpdateMode,
+}
+
+enum GitRefUpdateMode {
+    Force(Option<gix::ObjectId>),
+    ForceWithLease(Diff<Option<gix::ObjectId>>),
+}
+
+impl GitRefUpdate {
+    /// Creates a forced update guarded by the expected target in
+    /// `targets.before`.
+    pub fn with_lease(full_name: GitRefNameBuf, targets: Diff<Option<gix::ObjectId>>) -> Self {
+        Self {
+            full_name,
+            mode: GitRefUpdateMode::ForceWithLease(targets),
+        }
+    }
+
+    /// Creates an unconditional forced update.
+    pub fn forced(full_name: GitRefNameBuf, new_target: Option<gix::ObjectId>) -> Self {
+        Self {
+            full_name,
+            mode: GitRefUpdateMode::Force(new_target),
+        }
+    }
+
+    fn new_target(&self) -> Option<&gix::ObjectId> {
+        match &self.mode {
+            GitRefUpdateMode::Force(new_target) => new_target.as_ref(),
+            GitRefUpdateMode::ForceWithLease(targets) => targets.after.as_ref(),
+        }
+    }
+
+    pub(crate) fn lease_arg(&self) -> Option<String> {
+        let GitRefUpdateMode::ForceWithLease(targets) = &self.mode else {
+            return None;
+        };
+        let name = self.full_name.as_str();
+        Some(match targets.before {
+            Some(id) => format!("--force-with-lease={name}:{id}"),
+            None => format!("--force-with-lease={name}:"),
+        })
+    }
+
+    pub(crate) fn refspec(&self) -> String {
+        // A leading '+' would bypass --force-with-lease
+        let name = self.full_name.as_str();
+        match self.new_target() {
+            None => format!(":{name}"),
+            Some(id) if matches!(self.mode, GitRefUpdateMode::Force(_)) => format!("+{id}:{name}"),
+            Some(id) => format!("{id}:{name}"),
+        }
+    }
 }
 
 /// Miscellaneous options for Git push command.
@@ -3857,8 +3837,6 @@ pub fn push_refs(
     callback: &mut dyn GitSubprocessCallback,
     options: &GitPushOptions,
 ) -> Result<GitPushStats, GitPushError> {
-    validate_remote_name(remote)?;
-
     let git_repo = get_git_repo(mut_repo.store())?;
     let to_tag_target = |name: &RefName, remote: &RemoteName, id: &CommitId| {
         let remote_matcher = StringMatcher::exact(remote);
@@ -3867,24 +3845,28 @@ pub fn push_refs(
             .unwrap_or(oid)
     };
     let ref_updates = itertools::chain(
-        targets.bookmarks.iter().map(|(name, update)| GitRefUpdate {
-            qualified_name: format!("refs/heads/{name}", name = name.as_str()).into(),
-            targets: update
-                .as_ref()
-                .map(|id| id.as_ref().map(owned_oid_from_commit_id)),
+        targets.bookmarks.iter().map(|(name, update)| {
+            GitRefUpdate::with_lease(
+                format!("refs/heads/{name}", name = name.as_str()).into(),
+                update
+                    .as_ref()
+                    .map(|id| id.as_ref().map(owned_oid_from_commit_id)),
+            )
         }),
-        targets.tags.iter().map(|(name, update)| GitRefUpdate {
-            qualified_name: format!("refs/tags/{name}", name = name.as_str()).into(),
-            targets: Diff {
-                before: update
-                    .before
-                    .as_ref()
-                    .map(|id| to_tag_target(name, remote, id)),
-                after: update
-                    .after
-                    .as_ref()
-                    .map(|id| to_tag_target(name, REMOTE_NAME_FOR_LOCAL_GIT_REPO, id)),
-            },
+        targets.tags.iter().map(|(name, update)| {
+            GitRefUpdate::with_lease(
+                format!("refs/tags/{name}", name = name.as_str()).into(),
+                Diff {
+                    before: update
+                        .before
+                        .as_ref()
+                        .map(|id| to_tag_target(name, remote, id)),
+                    after: update
+                        .after
+                        .as_ref()
+                        .map(|id| to_tag_target(name, REMOTE_NAME_FOR_LOCAL_GIT_REPO, id)),
+                },
+            )
         }),
     )
     .collect_vec();
@@ -3902,12 +3884,12 @@ pub fn push_refs(
     let pushed: HashSet<&GitRefName> = push_stats.pushed.iter().map(AsRef::as_ref).collect();
     let pushed_bookmark_updates = || {
         iter::zip(&targets.bookmarks, &ref_updates[..targets.bookmarks.len()])
-            .filter(|(_, ref_update)| pushed.contains(&*ref_update.qualified_name))
+            .filter(|(_, ref_update)| pushed.contains(&*ref_update.full_name))
             .map(|((name, update), ref_update)| (&**name, update, ref_update))
     };
     let pushed_tag_updates = || {
         iter::zip(&targets.tags, &ref_updates[targets.bookmarks.len()..])
-            .filter(|(_, ref_update)| pushed.contains(&*ref_update.qualified_name))
+            .filter(|(_, ref_update)| pushed.contains(&*ref_update.full_name))
             .map(|((name, update), ref_update)| (&**name, update, ref_update))
     };
 
@@ -3917,14 +3899,18 @@ pub fn push_refs(
     // isn't a hard error.
     for (name, _, ref_update) in pushed_bookmark_updates() {
         let symbol = name.to_remote_symbol(remote);
-        let edit = to_fetched_ref_update(GitRefKind::Bookmark, symbol, ref_update.targets.after);
+        let edit = to_fetched_ref_update(
+            GitRefKind::Bookmark,
+            symbol,
+            ref_update.new_target().copied(),
+        );
         if let Err(err) = git_repo.edit_reference(edit) {
             tracing::warn!(?symbol, ?err, "failed to update fetched bookmark ref");
         }
     }
     for (name, _, ref_update) in pushed_tag_updates() {
         let symbol = name.to_remote_symbol(remote);
-        let edit = to_fetched_ref_update(GitRefKind::Tag, symbol, ref_update.targets.after);
+        let edit = to_fetched_ref_update(GitRefKind::Tag, symbol, ref_update.new_target().copied());
         if let Err(err) = git_repo.edit_reference(edit) {
             tracing::warn!(?symbol, ?err, "failed to update remote tag ref");
         }
@@ -3957,28 +3943,7 @@ pub fn push_updates(
     callback: &mut dyn GitSubprocessCallback,
     options: &GitPushOptions,
 ) -> Result<GitPushStats, GitPushError> {
-    let mut qualified_remote_refs_expected_locations = HashMap::new();
-    let mut refspecs = vec![];
-    for update in updates {
-        qualified_remote_refs_expected_locations.insert(
-            update.qualified_name.as_ref(),
-            update.targets.before.as_deref(),
-        );
-        if let Some(new_target) = &update.targets.after {
-            // We always force-push. We use the push_negotiation callback in
-            // `push_refs` to check that the refs did not unexpectedly move on
-            // the remote.
-            refspecs.push(RefSpec::forced(
-                new_target.to_string(),
-                &update.qualified_name,
-            ));
-        } else {
-            // Prefixing this with `+` to force-push or not should make no
-            // difference. The push negotiation happens regardless, and wouldn't
-            // allow creating a branch if it's not a fast-forward.
-            refspecs.push(RefSpec::delete(&update.qualified_name));
-        }
-    }
+    validate_remote_name(remote_name)?;
 
     let git_backend = get_git_backend(repo.store())?;
     let git_repo = git_backend.git_repo();
@@ -3989,13 +3954,9 @@ pub fn push_updates(
         return Err(GitPushError::NoSuchRemote(remote_name.to_owned()));
     }
 
-    let refs_to_push: Vec<RefToPush> = refspecs
-        .iter()
-        .map(|full_refspec| RefToPush::new(full_refspec, &qualified_remote_refs_expected_locations))
-        .collect();
-
-    let mut push_stats = git_ctx.spawn_push(remote_name, &refs_to_push, callback, options)?;
+    let mut push_stats = git_ctx.spawn_push(remote_name, updates, callback, options)?;
     push_stats.pushed.sort();
+    push_stats.up_to_date.sort();
     push_stats.rejected.sort();
     push_stats.remote_rejected.sort();
     Ok(push_stats)
