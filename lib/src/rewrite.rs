@@ -49,6 +49,7 @@ use crate::commit_builder::CommitBuilder;
 use crate::repo::MutableRepo;
 use crate::repo::Repo;
 use crate::revset::RevsetExpression;
+use crate::settings::SignBehavior;
 
 /// Merges `commits` and tries to resolve any conflicts recursively.
 pub async fn merge_commit_trees(repo: &dyn Repo, commits: &[Commit]) -> BackendResult<MergedTree> {
@@ -326,6 +327,19 @@ impl<'repo> CommitRewriter<'repo> {
             .rewrite_commit(&self.old_commit)
             .await
             .set_parents(self.new_parents)
+    }
+
+    /// Reparents without changing the author or committer, including their
+    /// timestamps, and uses [`SignBehavior::Keep`] for existing signatures
+    pub async fn reparent_preserving_metadata(self) -> CommitBuilder<'repo> {
+        let old = self.old_commit.store_commit().clone();
+        let mut builder = self.reparent().await;
+        if builder.author() != &old.author {
+            builder = builder.set_author(old.author.clone());
+        }
+        builder
+            .set_committer(old.committer.clone())
+            .set_sign_behavior(SignBehavior::Keep)
     }
 }
 

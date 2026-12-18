@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io;
 use std::io::Write as _;
@@ -916,13 +915,12 @@ fn ready_to_push_revset_expression(
 /// Warns about selected commits that are immutable and therefore cannot be
 /// rewritten.
 ///
-/// Returns the updated list of bookmark names and corresponding
-/// [`BookmarkPushUpdate`]s, and the number of signed commits.
+/// Returns the updated push targets and the number of signed commits
 async fn sign_commits_before_push<'a>(
     ui: &Ui,
     tx: &mut WorkspaceCommandTransaction<'_>,
     commits_to_push: Arc<UserRevsetExpression>,
-    by_remote: Vec<(&'a RemoteName, GitPushRefTargets)>,
+    mut by_remote: Vec<(&'a RemoteName, GitPushRefTargets)>,
 ) -> Result<(Vec<(&'a RemoteName, GitPushRefTargets)>, usize), CommandError> {
     let workspace_helper = tx.base_workspace_helper();
     let settings = tx.settings();
@@ -960,16 +958,14 @@ async fn sign_commits_before_push<'a>(
 
     let commit_ids: IndexSet<CommitId> = workspace_helper
         .attach_revset_evaluator(needs_signing.minus(&immutable))
-        .evaluate_to_commits()
+        .evaluate_to_commit_ids()
         .await?
-        .map_ok(|commit| commit.id().clone())
         .try_collect()
         .await?;
     if commit_ids.is_empty() {
         return Ok((by_remote, 0));
     }
 
-    let mut old_to_new_commits_map: HashMap<CommitId, CommitId> = HashMap::new();
     let mut num_rebased_descendants = 0;
     {
         let mut progress_writer = ProgressWriter::new(ui, "Signing");
@@ -979,50 +975,39 @@ async fn sign_commits_before_push<'a>(
                 commit_ids.iter().cloned().collect_vec(),
                 async |rewriter: CommitRewriter<'_>| {
                     let old_commit = rewriter.old_commit();
-                    let old_commit_id = old_commit.id().clone();
+                    let sign = commit_ids.contains(old_commit.id());
                     if let Some(writer) = &mut progress_writer {
                         writer
                             .display(&short_change_hash(old_commit.change_id()))
                             .ok();
                     }
-                    if commit_ids.contains(&old_commit_id) {
-                        let commit = rewriter
-                            .reparent()
-                            .await
-                            .set_sign_behavior(SignBehavior::Force)
-                            .write()
-                            .await?;
-                        old_to_new_commits_map.insert(old_commit_id, commit.id().clone());
+                    let mut builder = rewriter.reparent_preserving_metadata().await;
+                    if sign {
+                        builder = builder.set_sign_behavior(SignBehavior::Force);
                     } else {
                         num_rebased_descendants += 1;
-                        let commit = rewriter.reparent().await.write().await?;
-                        old_to_new_commits_map.insert(old_commit_id, commit.id().clone());
                     }
+                    builder.write().await?;
                     Ok(())
                 },
             )
             .await?;
     }
 
-    let map_to_new_commits = |updates: Vec<(RefNameBuf, Diff<Option<CommitId>>)>| {
-        updates
-            .into_iter()
-            .map(|(name, Diff { before, after })| {
-                let after = after.map(|id| old_to_new_commits_map.get(&id).cloned().unwrap_or(id));
-                (name, Diff { before, after })
-            })
-            .collect()
-    };
-    let by_remote = by_remote
-        .into_iter()
-        .map(|(name, ref_updates)| {
-            let ref_updates = GitPushRefTargets {
-                bookmarks: map_to_new_commits(ref_updates.bookmarks),
-                tags: map_to_new_commits(ref_updates.tags),
-            };
-            (name, ref_updates)
-        })
-        .collect();
+    // Each rewrite is one-to-one. Resolve refs independently since several
+    // bookmarks or tags can point to the same commit
+    for (_, targets) in &mut by_remote {
+        for (_, update) in targets.bookmarks.iter_mut().chain(&mut targets.tags) {
+            if let Some(id) = &mut update.after {
+                *id = tx
+                    .repo()
+                    .new_parents(std::slice::from_ref(id))
+                    .into_iter()
+                    .exactly_one()
+                    .unwrap();
+            }
+        }
+    }
 
     if let Some(mut formatter) = ui.status_formatter() {
         let num_updated_signatures = commit_ids.len();
