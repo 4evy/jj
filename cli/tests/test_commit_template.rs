@@ -15,6 +15,7 @@
 use indoc::indoc;
 use regex::Regex;
 use testutils::TestResult;
+use testutils::git;
 
 use crate::common::TestEnvironment;
 
@@ -844,6 +845,69 @@ fn test_log_bookmarks() {
     │ ○  bookmark1@origin(+1/-1)
     ├─╯
     ◆
+    [EOF]
+    ");
+}
+
+#[test]
+fn test_log_fetched_git_refs() {
+    let test_env = TestEnvironment::default();
+    test_env.run_jj_in(".", ["git", "init", "repo"]).success();
+    let work_dir = test_env.work_dir("repo");
+    let remote_path = test_env.env_root().join("origin");
+    let git_repo = git::init(&remote_path);
+    for number in [123, 456] {
+        let file = format!("pr{number}");
+        git::add_commit(
+            &git_repo,
+            &format!("refs/pull/{number}/head"),
+            &file,
+            file.as_bytes(),
+            &format!("pull request {number}"),
+            &[],
+        );
+    }
+    work_dir
+        .run_jj([
+            "git",
+            "remote",
+            "add",
+            "origin",
+            remote_path.to_str().unwrap(),
+        ])
+        .success();
+    work_dir
+        .run_jj(["git", "ref", "fetch", "refs/pull/*/head"])
+        .success();
+
+    let template = r#"commit_id.short() ++ " " ++ if(fetched_git_refs, fetched_git_refs, "(no fetched refs)") ++ "\n""#;
+    let output = work_dir.run_jj(["log", "-r", "all()", "-T", template]);
+    insta::assert_snapshot!(output, @r"
+    @  e8849ae12c70 (no fetched refs)
+    │ ○  88d135c9833e refs/pull/456/head@origin
+    ├─╯
+    │ ○  84c6f409c819 refs/pull/123/head@origin
+    ├─╯
+    ◆  000000000000 (no fetched refs)
+    [EOF]
+    ");
+
+    let template = r#"fetched_git_refs.map(|ref| ref.name() ++ "@" ++ ref.remote()).join(", ")"#;
+    let output = work_dir.run_jj([
+        "log",
+        "-r",
+        "fetched_git_refs('refs/pull/*/head')",
+        "-T",
+        template,
+    ]);
+    insta::assert_snapshot!(output, @r"
+    ○  refs/pull/456/head@origin
+    │
+    ~
+
+    ○  refs/pull/123/head@origin
+    │
+    ~
     [EOF]
     ");
 }

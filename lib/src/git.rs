@@ -44,6 +44,7 @@ use futures::TryStreamExt as _;
 use futures::stream;
 use gix::refspec::Instruction;
 use gix::remote::fetch::Shallow;
+use indexmap::IndexMap;
 use itertools::Itertools as _;
 use jj_config::config::ConfigGetError;
 use jj_config::settings::UserSettings;
@@ -634,18 +635,9 @@ async fn import_refs_inner(
     //
     // changed_git_refs aren't respected because changed_remote_bookmarks/tags
     // should include all heads that will become reachable in jj.
-    let index = mut_repo.index();
-    let missing_head_ids: Vec<&CommitId> = stream::iter(&new_referenced_heads)
-        .map(async move |id| (id, index.has_id(id).await))
-        .buffered(mut_repo.store().concurrency())
-        .filter_map(async move |m| match m {
-            (id, Ok(false)) => Some(Ok(id)),
-            (_, Ok(true)) => None,
-            (_, Err(err)) => Some(Err(GitImportError::Index(err))),
-        })
-        .try_collect()
-        .await?;
+    let missing_head_ids = missing_head_ids(mut_repo, &new_referenced_heads).await?;
     let heads_imported = git_backend.import_head_commits(missing_head_ids).is_ok();
+    let index = mut_repo.index();
 
     // Import new remote heads
     let mut head_commits = Vec::new();
@@ -755,20 +747,34 @@ async fn import_refs_inner(
     Ok(stats)
 }
 
-/// Imports a single commit from the underlying Git repo into the Jujutsu repo.
-pub async fn import_commit(
+async fn missing_head_ids<'a>(
+    repo: &MutableRepo,
+    heads: impl IntoIterator<Item = &'a CommitId>,
+) -> Result<Vec<&'a CommitId>, IndexError> {
+    let index = repo.index();
+    stream::iter(heads)
+        .map(async move |id| index.has_id(id).await.map(|known| (!known).then_some(id)))
+        .buffered(repo.store().concurrency())
+        .try_filter_map(futures::future::ok)
+        .try_collect()
+        .await
+}
+
+/// Imports raw Git targets as visible heads in source order.
+pub async fn import_commits<'a>(
     mut_repo: &mut MutableRepo,
-    commit_id: CommitId,
-) -> Result<Commit, GitImportError> {
+    ids: impl Iterator<Item = &'a CommitId> + Clone,
+) -> Result<Vec<Commit>, GitImportError> {
     let store = mut_repo.store();
     let git_backend = get_git_backend(store)?;
-    let index = mut_repo.index();
-    if !index.has_id(&commit_id).await? {
-        git_backend.import_head_commits([&commit_id])?;
-    }
-    let commit = store.get_commit_async(&commit_id).await?;
-    mut_repo.add_head(&commit).await?;
-    Ok(commit)
+    git_backend.import_head_commits(missing_head_ids(mut_repo, ids.clone()).await?)?;
+    let commits: Vec<_> = stream::iter(ids)
+        .map(|id| store.get_commit_async(id))
+        .buffered(store.concurrency())
+        .try_collect()
+        .await?;
+    mut_repo.add_heads(&commits).await?;
+    Ok(commits)
 }
 
 /// Finds commits that used to be reachable in git that no longer are reachable.
@@ -3100,9 +3106,15 @@ pub enum GitFetchError {
         /// The requested ref or object ID.
         fetch_source: String,
     },
-    /// Failed to remove the temporary refs used for the fetch.
-    #[error("Failed to clean up temporary Git refs")]
-    TemporaryRefCleanup(#[source] gix::Error),
+    /// Failed to remove the temporary refs used for the fetch
+    #[error("Failed to clean up temporary Git refs under '{prefix}'")]
+    TemporaryRefsCleanup {
+        /// Namespace reserved for this fetch
+        prefix: String,
+        /// Error enumerating or deleting temporary refs
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     /// The remote name is not usable by jj.
     #[error(transparent)]
     RemoteName(#[from] GitRemoteNameError),
@@ -3476,46 +3488,81 @@ fn parse_fetch_refspec(
     }
 }
 
-/// Helper struct to execute multiple `git fetch` operations
-pub struct GitFetch<'a> {
-    mut_repo: &'a mut MutableRepo,
+/// A fully qualified ref, ref pattern or full object ID for a raw fetch.
+#[derive(Debug)]
+pub struct GitFetchSource(String);
+
+impl GitFetchSource {
+    /// Validates a ref name or pattern using Git's fetch refspec syntax.
+    pub fn from_ref(name: String) -> Result<Self, GitFetchError> {
+        let valid = if name.contains('*') {
+            let spec = format!("{name}:refs/*");
+            gix::refspec::parse(spec.as_str().into(), gix::refspec::parse::Operation::Fetch).is_ok()
+        } else {
+            gix::validate::reference::name(BStr::new(&name)).is_ok()
+        };
+        if !name.starts_with("refs/") || !valid {
+            return Err(GitFetchError::InvalidSource { fetch_source: name });
+        }
+        Ok(Self(name))
+    }
+
+    /// Whether this source can expand to multiple targets.
+    pub fn is_pattern(&self) -> bool {
+        self.0.contains('*')
+    }
+}
+
+impl From<gix::ObjectId> for GitFetchSource {
+    fn from(id: gix::ObjectId) -> Self {
+        Self(id.to_string())
+    }
+}
+
+/// Git subprocess state shared by bookmark and raw-ref fetches.
+pub struct GitFetchContext {
+    store: Arc<Store>,
     git_repo: Box<gix::Repository>,
     git_ctx: GitSubprocessContext,
-    import_options: &'a GitImportOptions,
-    fetched: Vec<FetchedRefs>,
-    shallow_commits: Vec<gix::ObjectId>,
+    shallow_commits: Option<gix::shallow::Commits>,
     shallow_boundary_changed: bool,
 }
 
-impl<'a> GitFetch<'a> {
-    /// Creates a new fetch helper for the given repo.
+impl GitFetchContext {
+    /// Starts a fetch session with the current shallow boundary.
     pub fn new(
-        mut_repo: &'a mut MutableRepo,
+        store: &Arc<Store>,
         subprocess_options: GitSubprocessOptions,
-        import_options: &'a GitImportOptions,
     ) -> Result<Self, GitFetchError> {
-        let git_backend = get_git_backend(mut_repo.store())?;
+        let git_backend = get_git_backend(store)?;
         let git_repo = Box::new(git_backend.git_repo());
-        let shallow_commits = read_shallow_commits(&git_repo)?;
+        let shallow_commits = git_repo
+            .shallow_commits()
+            .map_err(GitFetchError::ShallowCommits)?;
         let git_ctx = GitSubprocessContext::from_git_backend(git_backend, subprocess_options);
-        Ok(GitFetch {
-            mut_repo,
+        Ok(Self {
+            store: store.clone(),
             git_repo,
             git_ctx,
-            import_options,
-            fetched: vec![],
             shallow_commits,
             shallow_boundary_changed: false,
         })
     }
 
-    fn refresh_shallow_state(&mut self) -> Result<(), GitFetchError> {
-        if refresh_git_shallow_state(
-            self.mut_repo.store(),
-            &mut self.git_repo,
-            &mut self.shallow_commits,
-        )? {
-            self.shallow_boundary_changed = true;
+    /// The Git repository used for this fetch.
+    pub fn git_repo(&self) -> &gix::Repository {
+        &self.git_repo
+    }
+
+    /// Whether a subprocess changed the boundary, even if the fetch failed.
+    pub fn shallow_boundary_changed(&self) -> bool {
+        self.shallow_boundary_changed
+    }
+
+    fn check_remote(&self, remote_name: &RemoteName) -> Result<(), GitFetchError> {
+        validate_remote_name(remote_name)?;
+        if try_find_active_remote_inner(&self.git_repo, remote_name).is_none() {
+            return Err(GitFetchError::NoSuchRemote(remote_name.to_owned()));
         }
         Ok(())
     }
@@ -3526,24 +3573,7 @@ impl<'a> GitFetch<'a> {
         refspecs: &[RefSpec],
         negative_refspecs: &[NegativeRefSpec],
         callback: &mut dyn GitSubprocessCallback,
-        depth: Option<NonZeroU32>,
-    ) -> Result<GitFetchStatus, GitFetchError> {
-        self.spawn_fetch_with_options(
-            remote_name,
-            refspecs,
-            negative_refspecs,
-            callback,
-            depth.map_or(Shallow::NoChange, Shallow::DepthAtRemote),
-        )
-    }
-
-    fn spawn_fetch_with_options(
-        &mut self,
-        remote_name: &RemoteName,
-        refspecs: &[RefSpec],
-        negative_refspecs: &[NegativeRefSpec],
-        callback: &mut dyn GitSubprocessCallback,
-        shallow: Shallow,
+        shallow: &Shallow,
     ) -> Result<GitFetchStatus, GitFetchError> {
         let fetch_result = self.git_ctx.spawn_fetch_with_options(
             remote_name,
@@ -3553,9 +3583,188 @@ impl<'a> GitFetch<'a> {
             shallow,
         );
         // Git may update the shallow boundary even when the overall fetch
-        // exits unsuccessfully, so refresh before propagating either result.
-        self.refresh_shallow_state()?;
-        Ok(fetch_result?)
+        // exits unsuccessfully, so refresh before propagating either result
+        let refresh_result = self.refresh_shallow_state();
+        let status = fetch_result?;
+        refresh_result?;
+        match status {
+            // Even forced updates can fail, e.g. implicit tag updates
+            GitFetchStatus::Updates(updates) if !updates.rejected.is_empty() => {
+                let names = updates.rejected.into_iter().map(|(name, _)| name).collect();
+                Err(GitFetchError::RejectedUpdates(names))
+            }
+            status => Ok(status),
+        }
+    }
+
+    fn refresh_shallow_state(&mut self) -> Result<(), GitFetchError> {
+        if self.shallow_commits.is_none()
+            && !self
+                .git_repo
+                .is_shallow()
+                .map_err(GitFetchError::ShallowCommits)?
+        {
+            return Ok(());
+        }
+        let backend = get_git_backend(&self.store)?;
+        let current = backend.refresh_shallow_state();
+        // If we can't read the new boundary, the old index isn't safe either
+        if let Ok(commits) = &current
+            && commits.as_deref().map(std::ops::Deref::deref)
+                == self.shallow_commits.as_deref().map(std::ops::Deref::deref)
+        {
+            return Ok(());
+        }
+        self.shallow_boundary_changed = true;
+        self.store.clear_caches();
+        self.shallow_commits = current.map_err(GitFetchError::RefreshShallowState)?;
+        Ok(())
+    }
+
+    /// Fetches refs and object IDs without changing remote-tracking refs.
+    /// Returns each matching ref name or full object ID once, in source order.
+    /// Exclusions also fetch one parent generation beyond the excluded history.
+    #[tracing::instrument(skip(self, callback))]
+    pub fn fetch_raw_refs(
+        &mut self,
+        remote: &RemoteName,
+        sources: Vec<GitFetchSource>,
+        callback: &mut dyn GitSubprocessCallback,
+        shallow: &Shallow,
+    ) -> Result<IndexMap<String, CommitId>, GitFetchError> {
+        self.check_remote(remote)?;
+        if sources.is_empty() {
+            return Ok(IndexMap::new());
+        }
+        // Keep concurrent fetches and overlapping patterns separate. Otherwise
+        // Git reports no updates for an already fetched pattern match.
+        let prefix = temporary_fetch_ref_prefix();
+        let mut specs = sources
+            .into_iter()
+            .enumerate()
+            .map(|(i, source)| {
+                let destination = if source.is_pattern() {
+                    format!("{prefix}{i}/{}", source.0)
+                } else {
+                    format!("{prefix}{i}")
+                };
+                RefSpec::forced(source.0, destination)
+            })
+            .collect_vec();
+        let mut targets = IndexMap::new();
+        // Apply shallow controls to each stack independently. A pattern needs
+        // its own result set so that no matches can be reported as an error.
+        let mut batches = specs.chunk_by_mut(|a, b| {
+            matches!(shallow, Shallow::NoChange)
+                && !a.source.contains('*')
+                && !b.source.contains('*')
+        });
+        let result = batches.try_for_each(|batch| {
+            let updates = self.fetch_raw_batch(remote, batch, callback, shallow)?;
+            if let [spec] = batch
+                && spec.source.contains('*')
+            {
+                if updates.updated.is_empty() {
+                    return Err(GitFetchError::NoSuchSource {
+                        remote: remote.to_owned(),
+                        fetch_source: spec.source.clone(),
+                    });
+                }
+                let pattern_prefix = spec.destination.strip_suffix(&spec.source).unwrap();
+                for (destination, _) in updates.updated {
+                    let source = destination
+                        .as_str()
+                        .strip_prefix(pattern_prefix)
+                        .expect("fetch destination should use the temporary prefix");
+                    if !targets.contains_key(source) {
+                        let id = self.resolve_fetched_commit(remote, source, &destination)?;
+                        targets.insert(source.to_owned(), id);
+                    }
+                }
+            } else {
+                for spec in batch {
+                    if !targets.contains_key(&spec.source) {
+                        let id = self.resolve_fetched_commit(
+                            remote,
+                            &spec.source,
+                            GitRefName::new(&spec.destination),
+                        )?;
+                        targets.insert(std::mem::take(&mut spec.source), id);
+                    }
+                }
+            }
+            Ok(())
+        });
+        result.and(delete_temporary_fetch_refs(&self.git_repo, &prefix))?;
+        Ok(targets)
+    }
+
+    fn fetch_raw_batch(
+        &mut self,
+        remote: &RemoteName,
+        specs: &[RefSpec],
+        callback: &mut dyn GitSubprocessCallback,
+        shallow: &Shallow,
+    ) -> Result<GitRefUpdates, GitFetchError> {
+        let mut fetch = |shallow| match self.spawn_fetch(remote, specs, &[], callback, shallow)? {
+            GitFetchStatus::Updates(updates) => Ok(updates),
+            GitFetchStatus::NoRemoteRef(fetch_source) => Err(GitFetchError::NoSuchSource {
+                remote: remote.to_owned(),
+                fetch_source,
+            }),
+        };
+        let updates = fetch(shallow)?;
+        if matches!(shallow, Shallow::Exclude { .. }) && !updates.updated.is_empty() {
+            fetch(&Shallow::Deepen(1))?;
+        }
+        Ok(updates)
+    }
+
+    fn resolve_fetched_commit(
+        &self,
+        remote_name: &RemoteName,
+        source: &str,
+        destination: &GitRefName,
+    ) -> Result<CommitId, GitFetchError> {
+        let reference = self
+            .git_repo
+            .find_reference(destination.as_str())
+            .map_err(|_| GitFetchError::NoSuchSource {
+                remote: remote_name.to_owned(),
+                fetch_source: source.to_owned(),
+            })?;
+        let commit_id = resolve_git_ref_to_commit_id(&reference, None).ok_or_else(|| {
+            GitFetchError::NotACommit {
+                remote: remote_name.to_owned(),
+                fetch_source: source.to_owned(),
+            }
+        })?;
+        Ok(CommitId::from_bytes(commit_id.as_bytes()))
+    }
+}
+
+/// Helper struct to execute multiple `git fetch` operations
+pub struct GitFetch<'a> {
+    mut_repo: &'a mut MutableRepo,
+    context: GitFetchContext,
+    import_options: &'a GitImportOptions,
+    fetched: Vec<FetchedRefs>,
+}
+
+impl<'a> GitFetch<'a> {
+    /// Creates a new fetch helper for the given repo.
+    pub fn new(
+        mut_repo: &'a mut MutableRepo,
+        subprocess_options: GitSubprocessOptions,
+        import_options: &'a GitImportOptions,
+    ) -> Result<Self, GitFetchError> {
+        let context = GitFetchContext::new(mut_repo.store(), subprocess_options)?;
+        Ok(Self {
+            mut_repo,
+            context,
+            import_options,
+            fetched: vec![],
+        })
     }
 
     /// Perform a `git fetch` on the local git repo, updating the
@@ -3571,12 +3780,7 @@ impl<'a> GitFetch<'a> {
         callback: &mut dyn GitSubprocessCallback,
         depth: Option<NonZeroU32>,
     ) -> Result<(), GitFetchError> {
-        validate_remote_name(remote_name)?;
-
-        // check the remote exists
-        if try_find_active_remote_inner(&self.git_repo, remote_name).is_none() {
-            return Err(GitFetchError::NoSuchRemote(remote_name.to_owned()));
-        }
+        self.context.check_remote(remote_name)?;
 
         let (mut remaining_refspecs, negative_refspecs) = expand_fetch_refspecs(remote_name, expr)?;
         if remaining_refspecs.is_empty() {
@@ -3591,22 +3795,24 @@ impl<'a> GitFetch<'a> {
         //
         // even more unfortunately, git errors out one refspec at a time,
         // meaning that the below cycle runs in O(#failed refspecs)
-        let updates = loop {
-            let status = self.spawn_fetch(
+        let shallow = depth.map_or(Shallow::NoChange, Shallow::DepthAtRemote);
+        loop {
+            let status = self.context.spawn_fetch(
                 remote_name,
                 &remaining_refspecs,
                 &negative_refspecs,
                 callback,
-                depth,
+                &shallow,
             )?;
             let failing_refspec = match status {
-                GitFetchStatus::Updates(updates) => break updates,
+                GitFetchStatus::Updates(_) => break,
                 GitFetchStatus::NoRemoteRef(failing_refspec) => failing_refspec,
             };
             tracing::debug!(failing_refspec, "failed to fetch ref");
             for refspec in remaining_refspecs.extract_if(.., |r| r.source == failing_refspec) {
                 // Even with --prune, an explicit ref won't be deleted during fetch.
                 if let Some(git_ref) = self
+                    .context
                     .git_repo
                     .try_find_reference(&refspec.destination)
                     .map_err(GitFetchError::FailedToPrune)?
@@ -3614,13 +3820,6 @@ impl<'a> GitFetch<'a> {
                     git_ref.delete().map_err(GitFetchError::FailedToPrune)?;
                 }
             }
-        };
-
-        // Since remote refs are "force" updated, there should usually be no
-        // rejected refs. One exception is implicit tag updates.
-        if !updates.rejected.is_empty() {
-            let names = updates.rejected.into_iter().map(|(name, _)| name).collect();
-            return Err(GitFetchError::RejectedUpdates(names));
         }
 
         self.fetched.push(FetchedRefs {
@@ -3637,10 +3836,8 @@ impl<'a> GitFetch<'a> {
         &self,
         remote_name: &RemoteName,
     ) -> Result<Option<RefNameBuf>, GitFetchError> {
-        if try_find_active_remote_inner(&self.git_repo, remote_name).is_none() {
-            return Err(GitFetchError::NoSuchRemote(remote_name.to_owned()));
-        }
-        let default_branch = self.git_ctx.spawn_remote_show(remote_name)?;
+        self.context.check_remote(remote_name)?;
+        let default_branch = self.context.git_ctx.spawn_remote_show(remote_name)?;
         tracing::debug!(?default_branch);
         Ok(default_branch)
     }
@@ -3654,21 +3851,22 @@ impl<'a> GitFetch<'a> {
     #[tracing::instrument(skip(self))]
     pub async fn import_refs(&mut self) -> Result<GitImportStats, GitImportError> {
         tracing::debug!("import_refs");
-        let refs_to_import =
-            diff_fetched_refs_to_import(self.mut_repo.view(), &self.git_repo, |kind, symbol| {
-                match kind {
-                    GitRefKind::Bookmark => self
-                        .fetched
-                        .iter()
-                        .filter(|fetched| fetched.remote == symbol.remote)
-                        .any(|fetched| fetched.bookmark_matcher.is_match(symbol.name.as_str())),
-                    GitRefKind::Tag => self
-                        .fetched
-                        .iter()
-                        .filter(|fetched| fetched.remote == symbol.remote)
-                        .any(|fetched| fetched.tag_matcher.is_match(symbol.name.as_str())),
-                }
-            })?;
+        let refs_to_import = diff_fetched_refs_to_import(
+            self.mut_repo.view(),
+            &self.context.git_repo,
+            |kind, symbol| match kind {
+                GitRefKind::Bookmark => self
+                    .fetched
+                    .iter()
+                    .filter(|fetched| fetched.remote == symbol.remote)
+                    .any(|fetched| fetched.bookmark_matcher.is_match(symbol.name.as_str())),
+                GitRefKind::Tag => self
+                    .fetched
+                    .iter()
+                    .filter(|fetched| fetched.remote == symbol.remote)
+                    .any(|fetched| fetched.tag_matcher.is_match(symbol.name.as_str())),
+            },
+        )?;
         let import_stats =
             import_refs_inner(self.mut_repo, refs_to_import, self.import_options).await?;
 
@@ -3679,225 +3877,45 @@ impl<'a> GitFetch<'a> {
 
     /// Whether a fetch changed the Git shallow boundary.
     pub fn shallow_boundary_changed(&self) -> bool {
-        self.shallow_boundary_changed
+        self.context.shallow_boundary_changed
     }
 }
 
-fn read_shallow_commits(git_repo: &gix::Repository) -> Result<Vec<gix::ObjectId>, GitFetchError> {
-    Ok(git_repo
-        .shallow_commits()
-        .map_err(GitFetchError::ShallowCommits)?
-        .map_or_else(Vec::new, |commits| commits.iter().copied().collect()))
-}
-
-fn refresh_git_shallow_state(
-    store: &Store,
-    git_repo: &mut gix::Repository,
-    previous_shallow_commits: &mut Vec<gix::ObjectId>,
-) -> Result<bool, GitFetchError> {
-    // A Git subprocess may update the shallow file without changing its
-    // modification time, so force gix to drop its file snapshot first.
-    git_repo
-        .reload()
-        .map_err(GitFetchError::RefreshShallowState)?;
-    let shallow_commits = read_shallow_commits(git_repo)?;
-    if shallow_commits == *previous_shallow_commits {
-        return Ok(false);
-    }
-    let git_backend = get_git_backend(store)?;
-    git_backend
-        .refresh_shallow_state()
-        .map_err(GitFetchError::RefreshShallowState)?;
-    store.clear_caches();
-    *previous_shallow_commits = shallow_commits;
-    Ok(true)
-}
-
-/// Fetches the commits identified by raw refs or full commit IDs.
-///
-/// IDs follow source order and no persistent refs are created
-///
-/// Temporary ref cleanup is attempted even if fetching fails, but cleanup errors
-/// are reported only when fetching otherwise succeeded
-#[tracing::instrument(skip(store, subprocess_options, callback))]
-pub fn fetch_commits(
-    store: &Store,
-    subprocess_options: GitSubprocessOptions,
-    remote_name: &RemoteName,
-    sources: &[&str],
-    callback: &mut dyn GitSubprocessCallback,
-    depth: Option<NonZeroU32>,
-) -> Result<Vec<CommitId>, GitFetchError> {
-    fetch_commits_with_options(
-        store,
-        subprocess_options,
-        remote_name,
-        sources,
-        callback,
-        depth,
-        None,
+fn temporary_fetch_ref_prefix() -> String {
+    let random_bytes = rand::random::<[u8; 16]>();
+    format!(
+        "{TEMPORARY_FETCH_REF_NAMESPACE}{}/",
+        crate::hex_util::encode_hex(&random_bytes)
     )
-    .0
 }
 
-/// Fetches commits with shallow-history controls.
-///
-/// The boolean reports whether the Git shallow boundary changed, including
-/// when the fetch itself failed.
-#[tracing::instrument(skip(store, subprocess_options, callback))]
-pub fn fetch_commits_with_options(
-    store: &Store,
-    subprocess_options: GitSubprocessOptions,
-    remote_name: &RemoteName,
-    sources: &[&str],
-    callback: &mut dyn GitSubprocessCallback,
-    depth: Option<NonZeroU32>,
-    shallow_exclude: Option<&str>,
-) -> (Result<Vec<CommitId>, GitFetchError>, bool) {
-    let result = validate_remote_name(remote_name).map_err(GitFetchError::from);
-    if let Err(err) = result {
-        return (Err(err), false);
-    }
-    for &source in sources {
-        // The source may be an object ID rather than a ref name. Full hexadecimal
-        // object IDs are valid partial ref names too, so this validation accepts
-        // both supported forms while rejecting malformed fetch input.
-        if gix::validate::reference::name_partial(BStr::new(source)).is_err() {
-            return (
-                Err(GitFetchError::InvalidSource {
-                    fetch_source: source.to_owned(),
-                }),
-                false,
-            );
-        }
-    }
-    let shallow_exclude = match shallow_exclude {
-        Some(source) => match gix::refs::PartialName::try_from(source) {
-            Ok(source) => Some(source),
-            Err(_) => {
-                return (
-                    Err(GitFetchError::InvalidSource {
-                        fetch_source: source.to_owned(),
-                    }),
-                    false,
-                );
-            }
-        },
-        None => None,
-    };
+fn delete_temporary_fetch_refs(
+    git_repo: &gix::Repository,
+    prefix: &str,
+) -> Result<(), GitFetchError> {
+    let references = git_repo
+        .references()
+        .map_err(|source| temporary_refs_cleanup_error(prefix, source))?;
+    let edits: Vec<_> = references
+        .prefixed(prefix)
+        .map_err(|source| temporary_refs_cleanup_error(prefix, source))?
+        .map_ok(remove_ref)
+        .try_collect()
+        .map_err(|source| temporary_refs_cleanup_error(prefix, source))?;
+    git_repo
+        .edit_references(edits)
+        .map_err(|source| temporary_refs_cleanup_error(prefix, source))?;
+    Ok(())
+}
 
-    let git_backend = match get_git_backend(store) {
-        Ok(backend) => backend,
-        Err(err) => return (Err(err.into()), false),
-    };
-    let mut git_repo = git_backend.git_repo();
-    let mut shallow_commits = match read_shallow_commits(&git_repo) {
-        Ok(commits) => commits,
-        Err(err) => return (Err(err), false),
-    };
-    if try_find_active_remote_inner(&git_repo, remote_name).is_none() {
-        return (
-            Err(GitFetchError::NoSuchRemote(remote_name.to_owned())),
-            false,
-        );
+fn temporary_refs_cleanup_error(
+    prefix: &str,
+    source: impl Into<Box<dyn std::error::Error + Send + Sync + 'static>>,
+) -> GitFetchError {
+    GitFetchError::TemporaryRefsCleanup {
+        prefix: prefix.to_owned(),
+        source: source.into(),
     }
-    let git_ctx = GitSubprocessContext::from_git_backend(git_backend, subprocess_options);
-
-    // Use unique destinations so concurrent fetches can't share or delete the
-    // same temporary refs. This also avoids overwriting pre-existing internal
-    // refs.
-    let refspecs = sources
-        .iter()
-        .map(|&source| {
-            let random_bytes = rand::random::<[u8; 16]>();
-            let destination = format!(
-                "{TEMPORARY_FETCH_REF_NAMESPACE}{}",
-                crate::hex_util::encode_hex(&random_bytes)
-            );
-            RefSpec::forced(source, destination)
-        })
-        .collect_vec();
-    let mut shallow_boundary_changed = false;
-    let fetch_result: Result<Vec<CommitId>, GitFetchError> = (|| {
-        let mut spawn_fetch = |shallow| {
-            let fetch_status = git_ctx.spawn_fetch_with_options(
-                remote_name,
-                &refspecs,
-                &[],
-                callback,
-                shallow,
-            );
-            shallow_boundary_changed |=
-                refresh_git_shallow_state(store, &mut git_repo, &mut shallow_commits)?;
-            fetch_status.map_err(GitFetchError::from)
-        };
-        let check_status = |status| match status {
-            GitFetchStatus::Updates(updates) => Ok(updates),
-            GitFetchStatus::NoRemoteRef(fetch_source) => {
-                return Err(GitFetchError::NoSuchSource {
-                    remote: remote_name.to_owned(),
-                    fetch_source,
-                });
-            }
-        };
-        let check_updates = |updates: GitRefUpdates| {
-            if updates.rejected.is_empty() {
-                Ok(())
-            } else {
-                let names = updates.rejected.into_iter().map(|(name, _)| name).collect();
-                Err(GitFetchError::RejectedUpdates(names))
-            }
-        };
-        if let Some(excluded_source) = shallow_exclude {
-            let updates = check_status(spawn_fetch(Shallow::Exclude {
-                remote_refs: vec![excluded_source],
-                since_cutoff: None,
-            })?)?;
-            check_updates(updates)?;
-            let updates = check_status(spawn_fetch(Shallow::Deepen(1))?)?;
-            check_updates(updates)?;
-        } else {
-            let updates = check_status(spawn_fetch(
-                depth.map_or(Shallow::NoChange, Shallow::DepthAtRemote),
-            )?)?;
-            check_updates(updates)?;
-        }
-
-        sources
-            .iter()
-            .zip(&refspecs)
-            .map(|(&source, refspec)| {
-                let reference = git_repo
-                    .find_reference(refspec.destination.as_str())
-                    .map_err(|_| GitFetchError::NoSuchSource {
-                        remote: remote_name.to_owned(),
-                        fetch_source: source.to_owned(),
-                    })?;
-                let commit_id =
-                    resolve_git_ref_to_commit_id(&reference, None).ok_or_else(|| {
-                        GitFetchError::NotACommit {
-                            remote: remote_name.to_owned(),
-                            fetch_source: source.to_owned(),
-                        }
-                    })?;
-                Ok(CommitId::from_bytes(commit_id.as_bytes()))
-            })
-            .collect()
-    })();
-    // Delete only this fetch's destinations, including any created before an
-    // error. A ref transaction also handles destinations that don't exist.
-    let cleanup_result = git_repo.edit_references(refspecs.into_iter().map(|refspec| {
-        gix::refs::transaction::RefEdit::delete(
-            refspec.destination.try_into().unwrap(),
-            gix::refs::transaction::PreviousValue::Any,
-        )
-    }));
-    let result = fetch_result.and_then(|commit_ids| {
-        cleanup_result
-            .map(|_| commit_ids)
-            .map_err(GitFetchError::TemporaryRefCleanup)
-    });
-    (result, shallow_boundary_changed)
 }
 
 /// Error from pushing to a Git remote.

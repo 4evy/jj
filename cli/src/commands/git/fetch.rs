@@ -23,7 +23,6 @@ use jj_lib::git::GitFetchRefExpression;
 use jj_lib::git::GitSettings;
 use jj_lib::git::IgnoredRefspec;
 use jj_lib::git::IgnoredRefspecs;
-use jj_lib::git::get_git_backend;
 use jj_lib::git::load_default_fetch_bookmarks;
 use jj_lib::ref_name::RefName;
 use jj_lib::ref_name::RemoteName;
@@ -162,6 +161,7 @@ pub async fn cmd_git_fetch(
         Some(texts) => Some(parse_union_name_patterns(ui, texts)?),
         None => is_specific.then(StringExpression::none),
     };
+    let git_repo = git::get_git_repo(tx.repo().store())?;
     let mut remote_ref_exprs = Vec::with_capacity(matching_remotes.len());
     if args.tracked {
         for &remote in &matching_remotes {
@@ -185,7 +185,6 @@ pub async fn cmd_git_fetch(
             remote_ref_exprs.push((remote, ref_expr));
         }
     } else {
-        let git_repo = get_git_backend(tx.repo_mut().store())?.git_repo();
         for &remote in &matching_remotes {
             let bookmark = if let Some(expr) = &common_bookmark_expr {
                 expr.clone()
@@ -209,7 +208,7 @@ pub async fn cmd_git_fetch(
     }
 
     let git_settings = GitSettings::from_settings(tx.settings())?;
-    let depth = super::get_git_fetch_depth(tx.settings(), tx.repo().store(), args.depth)?;
+    let depth = super::get_git_fetch_depth(tx.settings(), &git_repo, args.depth)?;
     let import_options = load_git_import_options(ui, &git_settings, &remote_settings)?;
     let index_store = tx.repo().base_repo().index_store().clone();
 

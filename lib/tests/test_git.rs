@@ -29,6 +29,7 @@ use std::sync::mpsc;
 use std::thread;
 
 use gix::remote::Direction;
+use gix::remote::fetch::Shallow;
 use itertools::Itertools as _;
 use jj_config::config::ConfigLayer;
 use jj_config::config::ConfigSource;
@@ -64,8 +65,10 @@ use jj_lib::default_backend_factories::git_backend_initializer;
 use jj_lib::git;
 use jj_lib::git::FailedRefExportReason;
 use jj_lib::git::GitFetch;
+use jj_lib::git::GitFetchContext;
 use jj_lib::git::GitFetchError;
 use jj_lib::git::GitFetchRefExpression;
+use jj_lib::git::GitFetchSource;
 use jj_lib::git::GitImportError;
 use jj_lib::git::GitImportOptions;
 use jj_lib::git::GitImportStats;
@@ -4506,6 +4509,33 @@ fn test_fetch_empty_repo() -> TestResult {
 }
 
 #[test]
+fn test_fetch_commits_with_no_sources_does_not_fetch_configured_refs() -> TestResult {
+    let test_data = GitRepoData::create();
+    let commit_id = empty_git_commit(&test_data.origin_repo, "refs/heads/main", &[]);
+    let subprocess_options = GitSubprocessOptions::from_settings(test_data.repo.settings())?;
+    let mut fetch = GitFetchContext::new(test_data.repo.store(), subprocess_options)?;
+    let targets = fetch.fetch_raw_refs(
+        "origin".as_ref(),
+        vec![],
+        &mut NullCallback,
+        &Shallow::NoChange,
+    )?;
+
+    assert!(targets.is_empty());
+    assert!(!fetch.shallow_boundary_changed());
+    assert!(test_data.git_repo.find_object(commit_id).is_err());
+    assert!(
+        test_data
+            .git_repo
+            .references()?
+            .prefixed("refs/remotes/origin/")?
+            .next()
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
 fn test_fetch_commits_from_refs() -> TestResult {
     let test_data = GitRepoData::create();
     let commit_id1 = empty_git_commit(&test_data.origin_repo, "refs/pull/123/head", &[]);
@@ -4520,16 +4550,19 @@ fn test_fetch_commits_from_refs() -> TestResult {
         "test existing ref",
     )?;
     let subprocess_options = GitSubprocessOptions::from_settings(test_data.repo.settings())?;
-    let fetched_ids = git::fetch_commits(
-        test_data.repo.store(),
-        subprocess_options,
+    let mut fetch = GitFetchContext::new(test_data.repo.store(), subprocess_options)?;
+    let targets = fetch.fetch_raw_refs(
         "origin".as_ref(),
-        &["refs/pull/123/head", "refs/changes/456"],
+        vec![
+            GitFetchSource::from_ref("refs/pull/123/head".into())?,
+            GitFetchSource::from_ref("refs/changes/456".into())?,
+        ],
         &mut NullCallback,
-        None,
+        &Shallow::NoChange,
     )?;
 
-    assert_eq!(fetched_ids, [jj_id(commit_id1), jj_id(commit_id2)]);
+    assert_eq!(targets["refs/pull/123/head"], jj_id(commit_id1));
+    assert_eq!(targets["refs/changes/456"], jj_id(commit_id2));
     assert_eq!(
         test_data.git_repo.find_reference(existing_ref_name)?.id(),
         existing_ref_target
@@ -4543,8 +4576,12 @@ fn test_fetch_commits_from_refs() -> TestResult {
         1
     );
     let mut tx = test_data.repo.start_transaction();
-    for fetched_id in fetched_ids {
-        let commit = git::import_commit(tx.repo_mut(), fetched_id).block_on()?;
+    let commits = git::import_commits(tx.repo_mut(), targets.values()).block_on()?;
+    assert_eq!(
+        commits.iter().map(Commit::id).collect_vec(),
+        [&jj_id(commit_id1), &jj_id(commit_id2)]
+    );
+    for commit in commits {
         assert!(tx.repo().view().heads().contains(commit.id()));
     }
     Ok(())
@@ -4555,22 +4592,18 @@ fn test_fetch_commit_by_id() -> TestResult {
     let test_data = GitRepoData::create();
     let commit_id = empty_git_commit(&test_data.origin_repo, "refs/hidden/review", &[]);
     let subprocess_options = GitSubprocessOptions::from_settings(test_data.repo.settings())?;
-    let commit_id_string = commit_id.to_string();
-    let [fetched_id] = git::fetch_commits(
-        test_data.repo.store(),
-        subprocess_options,
+    let mut fetch = GitFetchContext::new(test_data.repo.store(), subprocess_options)?;
+    let targets = fetch.fetch_raw_refs(
         "origin".as_ref(),
-        &[&commit_id_string],
+        vec![commit_id.into()],
         &mut NullCallback,
-        None,
-    )?
-    .try_into()
-    .unwrap();
+        &Shallow::NoChange,
+    )?;
 
-    assert_eq!(fetched_id, jj_id(commit_id));
+    assert_eq!(targets[&commit_id.to_string()], jj_id(commit_id));
     let mut tx = test_data.repo.start_transaction();
-    let commit = git::import_commit(tx.repo_mut(), fetched_id).block_on()?;
-    assert!(tx.repo().view().heads().contains(commit.id()));
+    git::import_commits(tx.repo_mut(), targets.values()).block_on()?;
+    assert!(tx.repo().view().heads().contains(&jj_id(commit_id)));
     Ok(())
 }
 
@@ -4585,13 +4618,12 @@ fn test_fetch_commit_cleans_up_non_commit_target() -> TestResult {
         "create non-commit ref",
     )?;
     let subprocess_options = GitSubprocessOptions::from_settings(test_data.repo.settings())?;
-    let result = git::fetch_commits(
-        test_data.repo.store(),
-        subprocess_options,
+    let mut fetch = GitFetchContext::new(test_data.repo.store(), subprocess_options)?;
+    let result = fetch.fetch_raw_refs(
         "origin".as_ref(),
-        &["refs/meta/blob"],
+        vec![GitFetchSource::from_ref("refs/meta/blob".into())?],
         &mut NullCallback,
-        None,
+        &Shallow::NoChange,
     );
 
     assert_matches!(result, Err(GitFetchError::NotACommit { .. }));
@@ -4611,13 +4643,15 @@ fn test_fetch_commits_cleans_up_if_source_is_missing() -> TestResult {
     let test_data = GitRepoData::create();
     empty_git_commit(&test_data.origin_repo, "refs/pull/123/head", &[]);
     let subprocess_options = GitSubprocessOptions::from_settings(test_data.repo.settings())?;
-    let result = git::fetch_commits(
-        test_data.repo.store(),
-        subprocess_options,
+    let mut fetch = GitFetchContext::new(test_data.repo.store(), subprocess_options)?;
+    let result = fetch.fetch_raw_refs(
         "origin".as_ref(),
-        &["refs/pull/123/head", "refs/pull/missing/head"],
+        vec![
+            GitFetchSource::from_ref("refs/pull/123/head".into())?,
+            GitFetchSource::from_ref("refs/pull/missing/head".into())?,
+        ],
         &mut NullCallback,
-        None,
+        &Shallow::NoChange,
     );
 
     assert_matches!(
@@ -4637,22 +4671,74 @@ fn test_fetch_commits_cleans_up_if_source_is_missing() -> TestResult {
 }
 
 #[test]
-fn test_fetch_commit_rejects_invalid_source() -> TestResult {
+fn test_fetch_commit_rejects_invalid_source() {
+    for name in [
+        "refs/pull/../head",
+        "refs/pull/*/*",
+        "refs/pull/*:refs/heads/main",
+        "pull/*/head",
+    ] {
+        assert_matches!(
+            GitFetchSource::from_ref(name.into()),
+            Err(GitFetchError::InvalidSource { fetch_source }) if fetch_source == name
+        );
+    }
+}
+
+#[test]
+fn test_fetch_ref_pattern_resolves_commits_and_cleans_up() -> TestResult {
     let test_data = GitRepoData::create();
+    let commit1 = empty_git_commit(&test_data.origin_repo, "refs/pull/123/head", &[]);
+    let commit2 = empty_git_commit(&test_data.origin_repo, "refs/pull/456/head", &[]);
     let subprocess_options = GitSubprocessOptions::from_settings(test_data.repo.settings())?;
-    let result = git::fetch_commits(
-        test_data.repo.store(),
-        subprocess_options,
+    let mut fetch = GitFetchContext::new(test_data.repo.store(), subprocess_options)?;
+    let targets = fetch.fetch_raw_refs(
         "origin".as_ref(),
-        &["refs/pull/../head"],
+        vec![GitFetchSource::from_ref("refs/pull/*/head".into())?],
         &mut NullCallback,
-        None,
+        &Shallow::NoChange,
+    )?;
+    assert!(!fetch.shallow_boundary_changed());
+
+    assert_eq!(
+        targets.into_iter().collect::<BTreeMap<_, _>>(),
+        btreemap! {
+            "refs/pull/123/head".into() => jj_id(commit1),
+            "refs/pull/456/head".into() => jj_id(commit2),
+        }
+    );
+    assert!(
+        test_data
+            .git_repo
+            .references()?
+            .prefixed("refs/jj/fetch/")?
+            .next()
+            .is_none()
     );
 
-    assert_matches!(
-        result,
-        Err(GitFetchError::InvalidSource { fetch_source })
-            if fetch_source == "refs/pull/../head"
+    let blob_id = test_data.origin_repo.write_blob(b"not a commit")?.detach();
+    test_data.origin_repo.reference(
+        "refs/pull/blob/head",
+        blob_id,
+        gix::refs::transaction::PreviousValue::MustNotExist,
+        "create non-commit ref",
+    )?;
+    let result = fetch.fetch_raw_refs(
+        "origin".as_ref(),
+        vec![GitFetchSource::from_ref("refs/pull/*/head".into())?],
+        &mut NullCallback,
+        &Shallow::NoChange,
+    );
+
+    assert_matches!(result, Err(GitFetchError::NotACommit { .. }));
+    assert!(!fetch.shallow_boundary_changed());
+    assert!(
+        test_data
+            .git_repo
+            .references()?
+            .prefixed("refs/jj/fetch/")?
+            .next()
+            .is_none()
     );
     Ok(())
 }

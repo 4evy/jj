@@ -38,7 +38,6 @@ use jj_lib::ref_name::RemoteRefSymbol;
 use jj_lib::ref_name::RemoteRefSymbolBuf;
 use jj_lib::revset;
 use jj_lib::settings::UserSettings;
-use jj_lib::store::Store;
 use r#ref::RefCommand;
 use r#ref::cmd_git_ref;
 
@@ -116,6 +115,8 @@ pub async fn cmd_git(
     }
 }
 
+// Git can update the shallow file even if a later fetch, import, or transaction
+// fails. Call after finishing the transaction so it can't save a stale index.
 fn reinit_index_after_shallow_change(
     ui: &Ui,
     index_store: &dyn IndexStore,
@@ -137,14 +138,13 @@ fn reinit_index_after_shallow_change(
 
 fn get_git_fetch_depth(
     settings: &UserSettings,
-    store: &Store,
+    git_repo: &gix::Repository,
     requested_depth: Option<NonZeroU32>,
 ) -> Result<Option<NonZeroU32>, CommandError> {
     if requested_depth.is_some() {
         return Ok(requested_depth);
     }
-    if git::get_git_backend(store)?
-        .git_repo()
+    if git_repo
         .is_shallow()
         .map_err(git::GitFetchError::ShallowCommits)?
     {
