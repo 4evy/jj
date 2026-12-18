@@ -807,7 +807,7 @@ fn test_workspace_add_override_path_in_store() {
     let output = main_dir.run_jj(["operation", "restore", "@--"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
-    Restored to operation: 7d5981d12f2a (2001-02-03 08:05:08) commit 006bd1130b84e90ab082adeabd7409270d5a86da
+    Restored to operation: 1cfa17be3884 (2001-02-03 08:05:08) commit 006bd1130b84e90ab082adeabd7409270d5a86da
     [EOF]
     ");
 
@@ -897,7 +897,7 @@ fn test_workspaces_conflicting_edits() {
     let output = secondary_dir.run_jj(["st"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
-    Error: The working copy is stale (not updated since operation 834aa7056a28).
+    Error: The working copy is stale (not updated since operation 59aa793baf99).
     Hint: Run `jj workspace update-stale` to update it.
     See https://docs.jj-vcs.dev/latest/working-copy/#stale-working-copy for more information.
     [EOF]
@@ -907,7 +907,7 @@ fn test_workspaces_conflicting_edits() {
     let output = secondary_dir.run_jj(["log"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
-    Error: The working copy is stale (not updated since operation 834aa7056a28).
+    Error: The working copy is stale (not updated since operation 59aa793baf99).
     Hint: Run `jj workspace update-stale` to update it.
     See https://docs.jj-vcs.dev/latest/working-copy/#stale-working-copy for more information.
     [EOF]
@@ -998,7 +998,7 @@ fn test_workspaces_updated_by_other() {
     let output = secondary_dir.run_jj(["st"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
-    Error: The working copy is stale (not updated since operation 834aa7056a28).
+    Error: The working copy is stale (not updated since operation 59aa793baf99).
     Hint: Run `jj workspace update-stale` to update it.
     See https://docs.jj-vcs.dev/latest/working-copy/#stale-working-copy for more information.
     [EOF]
@@ -1248,14 +1248,14 @@ fn test_workspaces_current_op_discarded_by_other(automatic: bool) {
     ]);
     insta::allow_duplicates! {
         insta::assert_snapshot!(output, @"
-        @  e56093ccc0 abandon commit de90575a14d8b9198dc0930f9de4a69f846ded36
-        ○  dfa0762189 create initial working-copy commit in workspace secondary
-        ○  a39530f714 add workspace 'secondary'
-        ○  eb6701963b new empty commit
-        ○  1d937e1f1e snapshot working copy
-        ○  e22ce69861 new empty commit
-        ○  48aa617132 snapshot working copy
-        ○  f63ee16f95 add workspace 'default'
+        @  fc9c6ab9ed abandon commit de90575a14d8b9198dc0930f9de4a69f846ded36
+        ○  23c828cb32 create initial working-copy commit in workspace secondary
+        ○  b6767a25fc add workspace 'secondary'
+        ○  8080617619 new empty commit
+        ○  ac669e1010 snapshot working copy
+        ○  fe757d9b18 new empty commit
+        ○  f9f1428576 snapshot working copy
+        ○  3366dbbb81 add workspace 'default'
         ○  0000000000
         [EOF]
         ");
@@ -1290,7 +1290,7 @@ fn test_workspaces_current_op_discarded_by_other(automatic: bool) {
         Parent commit (@-): rzvqmyuk 891f0006 (empty) (no description set)
         [EOF]
         ------- stderr -------
-        Failed to read working copy's current operation; attempting recovery. Error message from read attempt: Object dfa076218911fb4f3adcb8dc66ea39d9dcf159c1b5df633087977a4c25448ac58ddcf809a8f8379f92b2a2f387467d5706d175aa4df9d205e2facbb381adea94 of type operation not found
+        Failed to read working copy's current operation; attempting recovery. Error message from read attempt: Object 23c828cb32cf8289a06e6ca1ce8ebb36895e65510c80c45bc65fc1006f83bd89a267bab45b6a36a0c4b8104c20149488946ff0856b66c3ee6d94b4198d6fcd62 of type operation not found
         Created and checked out recovery commit 866928d1e0fd
         [EOF]
         ");
@@ -1308,7 +1308,7 @@ fn test_workspaces_current_op_discarded_by_other(automatic: bool) {
         let output = secondary_dir.run_jj(["workspace", "update-stale"]);
         insta::assert_snapshot!(output, @"
         ------- stderr -------
-        Failed to read working copy's current operation; attempting recovery. Error message from read attempt: Object dfa076218911fb4f3adcb8dc66ea39d9dcf159c1b5df633087977a4c25448ac58ddcf809a8f8379f92b2a2f387467d5706d175aa4df9d205e2facbb381adea94 of type operation not found
+        Failed to read working copy's current operation; attempting recovery. Error message from read attempt: Object 23c828cb32cf8289a06e6ca1ce8ebb36895e65510c80c45bc65fc1006f83bd89a267bab45b6a36a0c4b8104c20149488946ff0856b66c3ee6d94b4198d6fcd62 of type operation not found
         Created and checked out recovery commit 866928d1e0fd
         [EOF]
         ");
@@ -1359,20 +1359,20 @@ fn test_workspaces_current_op_discarded_by_other(automatic: bool) {
         insta::assert_snapshot!(output, @"
         @  kmkuslsw test.user@example.com 2001-02-03 08:05:18 secondary@ 18851b39
         │  RECOVERY COMMIT FROM `jj workspace update-stale`
-        │  -- operation 0c043bf08fbb snapshot working copy
+        │  -- operation d0b5531f7790 snapshot working copy
         ○  kmkuslsw/1 test.user@example.com 2001-02-03 08:05:18 866928d1 (hidden)
            (empty) RECOVERY COMMIT FROM `jj workspace update-stale`
-           -- operation 2617bcd8cc4a recovery commit
+           -- operation 0ade511b37d1 recovery commit
         [EOF]
         ");
     } else {
         insta::assert_snapshot!(output, @"
         @  kmkuslsw test.user@example.com 2001-02-03 08:05:18 secondary@ 18851b39
         │  RECOVERY COMMIT FROM `jj workspace update-stale`
-        │  -- operation c320b2ce39e2 snapshot working copy
+        │  -- operation 1165e8e535ca snapshot working copy
         ○  kmkuslsw/1 test.user@example.com 2001-02-03 08:05:18 866928d1 (hidden)
            (empty) RECOVERY COMMIT FROM `jj workspace update-stale`
-           -- operation 2617bcd8cc4a recovery commit
+           -- operation 0ade511b37d1 recovery commit
         [EOF]
         ");
     }
@@ -1430,8 +1430,8 @@ fn test_workspaces_unpublished_operation_same_tree() {
     let output = main_dir.run_jj(["status"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
-    Internal error: The repo was loaded at operation eb46e46959f1, which seems to be a sibling of the working copy's operation 2a68fa5a5771
-    Hint: Run `jj op integrate 2a68fa5a5771` to add the working copy's operation to the operation log.
+    Internal error: The repo was loaded at operation f803de318129, which seems to be a sibling of the working copy's operation 98c0f70e9109
+    Hint: Run `jj op integrate 98c0f70e9109` to add the working copy's operation to the operation log.
     [EOF]
     [exit status: 255]
     ");
@@ -1572,7 +1572,7 @@ fn test_workspaces_auto_update_stale_at_head_operation() {
     let output = secondary_dir.run_jj(["--at-op=@", "status"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
-    Error: The working copy is stale (not updated since operation 0ad4defe1afa).
+    Error: The working copy is stale (not updated since operation a3e06deab907).
     Hint: Run `jj workspace update-stale` to update it.
     See https://docs.jj-vcs.dev/latest/working-copy/#stale-working-copy for more information.
     [EOF]
@@ -1681,7 +1681,7 @@ fn test_colocated_workspace_update_stale() {
     let output = main_dir.run_jj(["st"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
-    Error: The working copy is stale (not updated since operation 572e45b3fba3).
+    Error: The working copy is stale (not updated since operation 69dc727b251c).
     Hint: Run `jj workspace update-stale` to update it.
     See https://docs.jj-vcs.dev/latest/working-copy/#stale-working-copy for more information.
     [EOF]
@@ -1787,7 +1787,7 @@ fn test_workspaces_update_stale_no_integrate_operation() {
     insta::assert_snapshot!(output, @r#"
     ------- stderr -------
     Error: The "@" expression resolved to more than one operation
-    Hint: Try specifying one of the operations by ID: 71fe27f8cb14, c4174f7a8f38
+    Hint: Try specifying one of the operations by ID: 8c341181b20f, ae1d367acfcf
     [EOF]
     [exit status: 1]
     "#);
@@ -1846,7 +1846,7 @@ fn test_workspaces_update_stale_at_head_operation() {
     insta::assert_snapshot!(output, @r#"
     ------- stderr -------
     Error: The "@" expression resolved to more than one operation
-    Hint: Try specifying one of the operations by ID: 0576c07f0572, 740d981fd6ae
+    Hint: Try specifying one of the operations by ID: 4d2a38d3e4d0, 4de98c4409b0
     [EOF]
     [exit status: 1]
     "#);
@@ -2053,7 +2053,7 @@ fn test_workspaces_forget_multi_transaction() {
     // the op log should have the multiple valid workspaces forgotten in a single tx
     let output = main_dir.run_jj(["op", "log", "--limit", "1"]);
     insta::assert_snapshot!(output, @"
-    @  2c8cd84d933f test-username@host.example.com default@ 2001-02-03 04:05:12.000 +07:00 - 2001-02-03 04:05:12.000 +07:00
+    @  f0ac647aac27 test-username@host.example.com default@ 2001-02-03 04:05:12.000 +07:00 - 2001-02-03 04:05:12.000 +07:00
     │  forget workspaces second, third
     │  args: jj workspace forget second third fourth
     [EOF]
@@ -2726,10 +2726,10 @@ fn test_debug_snapshot() {
     work_dir.run_jj(["util", "snapshot"]).success();
     let output = work_dir.run_jj(["op", "log"]);
     insta::assert_snapshot!(output, @"
-    @  62b5d8dfab94 test-username@host.example.com default@ 2001-02-03 04:05:08.000 +07:00 - 2001-02-03 04:05:08.000 +07:00
+    @  5a8298fbcb11 test-username@host.example.com default@ 2001-02-03 04:05:08.000 +07:00 - 2001-02-03 04:05:08.000 +07:00
     │  snapshot working copy
     │  args: jj util snapshot
-    ○  f63ee16f9553 test-username@host.example.com 2001-02-03 04:05:07.000 +07:00 - 2001-02-03 04:05:07.000 +07:00
+    ○  3366dbbb81ac test-username@host.example.com 2001-02-03 04:05:07.000 +07:00 - 2001-02-03 04:05:07.000 +07:00
     │  add workspace 'default'
     ○  000000000000 root()
     [EOF]
@@ -2737,13 +2737,13 @@ fn test_debug_snapshot() {
     work_dir.run_jj(["describe", "-m", "initial"]).success();
     let output = work_dir.run_jj(["op", "log"]);
     insta::assert_snapshot!(output, @"
-    @  d90fc7eaed20 test-username@host.example.com default@ 2001-02-03 04:05:10.000 +07:00 - 2001-02-03 04:05:10.000 +07:00
+    @  5a795aa5b600 test-username@host.example.com default@ 2001-02-03 04:05:10.000 +07:00 - 2001-02-03 04:05:10.000 +07:00
     │  describe commit 006bd1130b84e90ab082adeabd7409270d5a86da
     │  args: jj describe -m initial
-    ○  62b5d8dfab94 test-username@host.example.com default@ 2001-02-03 04:05:08.000 +07:00 - 2001-02-03 04:05:08.000 +07:00
+    ○  5a8298fbcb11 test-username@host.example.com default@ 2001-02-03 04:05:08.000 +07:00 - 2001-02-03 04:05:08.000 +07:00
     │  snapshot working copy
     │  args: jj util snapshot
-    ○  f63ee16f9553 test-username@host.example.com 2001-02-03 04:05:07.000 +07:00 - 2001-02-03 04:05:07.000 +07:00
+    ○  3366dbbb81ac test-username@host.example.com 2001-02-03 04:05:07.000 +07:00 - 2001-02-03 04:05:07.000 +07:00
     │  add workspace 'default'
     ○  000000000000 root()
     [EOF]
@@ -2804,8 +2804,8 @@ fn test_workspaces_remove_undo_readd() {
     ------- stderr -------
     Warning: Undoing a workspace removal restores the workspace, but does not restore the workspace directory.
     Hint: Run `jj workspace forget` then `jj workspace add` to recreate the directory.
-    Undid operation: 658813fd1183 (2001-02-03 08:05:10) remove workspace secondary
-    Restored to operation: 7854baeee5c6 (2001-02-03 08:05:09) create initial working-copy commit in workspace secondary
+    Undid operation: ddc0e3e292ad (2001-02-03 08:05:10) remove workspace secondary
+    Restored to operation: aedab4126b03 (2001-02-03 08:05:09) create initial working-copy commit in workspace secondary
     [EOF]
     ");
 

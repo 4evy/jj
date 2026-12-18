@@ -134,7 +134,7 @@ fn test_git_fetch_with_default_config() {
     ------- stderr -------
     Fetching from Git remotes: origin
     bookmark: origin@origin [new] untracked
-    Operation left uncommitted because --no-integrate-operation was requested: 5500d10ac059
+    Operation left uncommitted because --no-integrate-operation was requested: 9406de384043
     [EOF]
     ");
     // No remote refs to import.
@@ -1701,8 +1701,8 @@ fn test_git_fetch_undo() {
     let output = target_dir.run_jj(["undo"]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
-    Undid operation: 23c6d6089da4 (2001-02-03 08:05:20) fetch from git remote(s) origin
-    Restored to operation: f9f128e730c0 (2001-02-03 08:05:07) add git remote origin
+    Undid operation: 9c3f3bf16d64 (2001-02-03 08:05:20) fetch from git remote(s) origin
+    Restored to operation: 2104a40bd9a0 (2001-02-03 08:05:07) add git remote origin
     [EOF]
     ");
     // The undo works as expected
@@ -1794,7 +1794,7 @@ fn test_fetch_undo_what() {
     let output = work_dir.run_jj(["op", "restore", "--what", "repo", &base_operation_id]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
-    Restored to operation: f9f128e730c0 (2001-02-03 08:05:07) add git remote origin
+    Restored to operation: 2104a40bd9a0 (2001-02-03 08:05:07) add git remote origin
     [EOF]
     ");
     insta::assert_snapshot!(get_bookmark_output(&work_dir), @"
@@ -1826,7 +1826,7 @@ fn test_fetch_undo_what() {
     ]);
     insta::assert_snapshot!(output, @"
     ------- stderr -------
-    Restored to operation: f9f128e730c0 (2001-02-03 08:05:07) add git remote origin
+    Restored to operation: 2104a40bd9a0 (2001-02-03 08:05:07) add git remote origin
     [EOF]
     ");
     insta::assert_snapshot!(get_bookmark_output(&work_dir), @"
@@ -2347,12 +2347,12 @@ fn test_git_fetch_remotely_rewritten() {
     insta::assert_snapshot!(output, @"
     ◆  kkmpptxz test.user@example.com 2001-02-03 08:05:14 book@origin 3ee37bc8
     │  (empty) bookmarked
-    │  -- operation c25ac3fc51ad fetch from git remote(s) origin
+    │  -- operation c10e20d1985f fetch from git remote(s) origin
     ○  kkmpptxz/1 test.user@example.com 2001-02-03 08:05:09 eedc2709 (hidden)
        (empty) bookmarked
     ◆  qpvuntsm test.user@example.com 2001-02-03 08:05:14 f30445f7
     │  (empty) modified
-    │  -- operation c25ac3fc51ad fetch from git remote(s) origin
+    │  -- operation c10e20d1985f fetch from git remote(s) origin
     ○  qpvuntsm/1 test.user@example.com 2001-02-03 08:05:08 97604bbe (hidden)
        (empty) original
     [EOF]
@@ -2387,12 +2387,12 @@ fn test_git_fetch_remotely_rewritten() {
     insta::assert_snapshot!(output, @"
     ◆  kkmpptxz test.user@example.com 2001-02-03 08:05:14 book@origin 3ee37bc8
     │  (empty) bookmarked
-    │  -- operation c25ac3fc51ad fetch from git remote(s) origin
+    │  -- operation c10e20d1985f fetch from git remote(s) origin
     ○  kkmpptxz/1 test.user@example.com 2001-02-03 08:05:09 eedc2709 (hidden)
        (empty) bookmarked
     ◆  qpvuntsm test.user@example.com 2001-02-03 08:05:14 f30445f7
     │  (empty) modified
-    │  -- operation c25ac3fc51ad fetch from git remote(s) origin
+    │  -- operation c10e20d1985f fetch from git remote(s) origin
     ○  qpvuntsm/1 test.user@example.com 2001-02-03 08:05:08 97604bbe (hidden)
        (empty) original
     [EOF]
@@ -2563,17 +2563,17 @@ fn test_git_fetch_remotely_rewritten_descendants() {
     insta::assert_snapshot!(output, @"
     ◆  mzvwutvl test.user@example.com 2001-02-03 08:05:16 book2@origin 3faff772
     │  (empty) bookmarked 2
-    │  -- operation 3a6ebafd42f1 fetch from git remote(s) origin
+    │  -- operation 2c871aa03bcd fetch from git remote(s) origin
     ○  mzvwutvl/1 test.user@example.com 2001-02-03 08:05:11 cce448c2 (hidden)
        (empty) bookmarked 2
     ◆  kkmpptxz test.user@example.com 2001-02-03 08:05:16 book1@origin ad5c5f3c
     │  (empty) bookmarked 1
-    │  -- operation f7a9e010b837 fetch from git remote(s) origin
+    │  -- operation 0fecfd3f574a fetch from git remote(s) origin
     ○  kkmpptxz/1 test.user@example.com 2001-02-03 08:05:09 2a6bbeb4 (hidden)
        (empty) bookmarked 1
     ◆  qpvuntsm test.user@example.com 2001-02-03 08:05:16 a843bfad
     │  (empty) modified
-    │  -- operation f7a9e010b837 fetch from git remote(s) origin
+    │  -- operation 0fecfd3f574a fetch from git remote(s) origin
     ○  qpvuntsm/1 test.user@example.com 2001-02-03 08:05:08 97604bbe (hidden)
        (empty) original
     [EOF]

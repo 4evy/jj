@@ -1277,8 +1277,7 @@ fn get_jj_command() -> Result<(JjBuilder, UserSettings), CommandError> {
         canary_cmd.args(&cmd_args);
         canary_cmd.arg("--at-operation");
         canary_cmd.arg(&at_operation);
-        canary_cmd.arg("debug");
-        canary_cmd.arg("snapshot");
+        canary_cmd.args(["operation", "log", "--limit=0"]);
 
         match canary_cmd.output() {
             Ok(output) if output.status.success() => {
